@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agents;
 mod chat;
+mod daily;
 mod dispatch;
 mod harness;
 mod memory;
 mod mobile;
 mod morning;
+mod pdf;
 mod planning;
 mod pty;
 
@@ -2365,6 +2368,7 @@ fn main() {
 
     let dispatch_state  = dispatch::DispatchState::default();
     let dispatch_claude = dispatch_state.claude_path.clone();
+    let agent_run_state = agents::AgentRunState::default();
 
     let harness_state = harness::HarnessState::default();
 
@@ -2375,6 +2379,7 @@ fn main() {
         .plugin(tauri_plugin_shell::init())
         .manage(events_state)
         .manage(dispatch_state)
+        .manage(agent_run_state)
         .manage(harness_state)
         .manage(pty_state)
         .manage(mobile::VoicePendingState::default())
@@ -2383,6 +2388,8 @@ fn main() {
             harness::reconcile_orphans();
             // Start the read-only mobile status server on 127.0.0.1:8787 (non-blocking).
             mobile::start(app.handle().clone());
+            // Register per-agent cron schedules; fires in a background thread.
+            agents::start_agent_scheduler(app.handle().clone());
             // Resolve claude at startup; login shell picks up NVM/Homebrew/custom PATH.
             let path = dispatch::resolve_claude_path();
             *dispatch_claude.lock().unwrap() = path;
@@ -2470,6 +2477,20 @@ fn main() {
             memory::memory_read,
             memory::memory_write,
             memory::memory_search,
+            agents::list_agents,
+            agents::get_agent,
+            agents::run_agent,
+            agents::stop_agent,
+            agents::open_path,
+            agents::open_agent_log,
+            agents::reset_agent_session,
+            agents::drain_scheduled_runs,
+            agents::scaffold_networked_settings,
+            daily::get_plan_state,
+            daily::get_daily_context,
+            daily::write_daily_recap,
+            daily::write_plan,
+            pdf::render_report_pdf,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
