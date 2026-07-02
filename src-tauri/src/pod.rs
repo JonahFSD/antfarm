@@ -317,6 +317,71 @@ pub fn merge_pod_branch(repo_path: &str, branch: &str) -> Result<String, String>
     result
 }
 
+// ── Failure capture (eval flywheel) ──────────────────────────────────────────
+// Best-effort: a capture failure must never block or fail the pod itself.
+// Feeds evals/flywheel.mjs, which drafts a candidate eval case per record so
+// a real failure becomes a permanent regression test instead of a one-off.
+
+/// The antfarm engine's own repo root (where `evals/` lives) — distinct from
+/// `repo_path`, which is whatever target repo this pod is building in.
+/// CARGO_MANIFEST_DIR is baked in at compile time as `<repo>/src-tauri`, so
+/// this resolves correctly regardless of the pod's runtime cwd.
+fn engine_root() -> std::path::PathBuf {
+    if let Ok(over) = std::env::var("ANTFARM_ENGINE_ROOT") {
+        if !over.is_empty() {
+            return std::path::PathBuf::from(over);
+        }
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+#[derive(Serialize)]
+struct FailureRecord<'a> {
+    ts: String,
+    repo: &'a str,
+    agent: &'a str,
+    kind: &'a str,
+    task: &'a str,
+    detail: &'a str,
+    diff: &'a str,
+    pod_id: &'a str,
+}
+
+/// Appends a failure record to `<engine repo>/evals/failures/<ts>.json`.
+/// Never returns an error to the caller — every failure mode is logged and
+/// swallowed so this can be called freely from the pod loop's hot path.
+fn write_failure_record(repo_path: &str, pod_id: &str, task: &str, detail: &str, diff: &str) {
+    let dir = engine_root().join("evals").join("failures");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[pod] {pod_id} warning: could not create evals/failures dir: {e}");
+        return;
+    }
+    let ts = chrono::Utc::now().to_rfc3339();
+    let record = FailureRecord {
+        ts: ts.clone(),
+        repo: repo_path,
+        agent: "builder",
+        kind: "reviewer_fail",
+        task,
+        detail,
+        diff,
+        pod_id,
+    };
+    let file_name = format!("{}.json", ts.replace([':', '.'], "-"));
+    let path = dir.join(file_name);
+    match serde_json::to_string_pretty(&record) {
+        Ok(json) => {
+            if let Err(e) = std::fs::write(&path, json) {
+                eprintln!("[pod] {pod_id} warning: could not write failure record to {path:?}: {e}");
+            }
+        }
+        Err(e) => eprintln!("[pod] {pod_id} warning: could not serialize failure record: {e}"),
+    }
+}
+
 // ── Terminal result ───────────────────────────────────────────────────────────
 
 /// Returned by pod_loop so callers (spec_loop) can act on the outcome.
@@ -442,6 +507,7 @@ fn pod_loop_inner(
             let msg = format!(
                 "After {MAX_ROUNDS} rounds the build is still not passing. Last issue:\n\n{fix_notes}"
             );
+            write_failure_record(&repo_path, &pod_id, &task, &fix_notes, &git_diff_head(&repo_path));
             emit_pod(&app, &pod_id, "needs_you", "needs_you", &msg, None, None, None);
             eprintln!("[pod] {pod_id} capped at {MAX_ROUNDS} rounds - escalating");
             return PodTerminal::NeedsYou { reason: msg };
@@ -594,6 +660,7 @@ fn pod_loop_inner(
             }
             Err(notes) => {
                 fix_notes = format!("Reviewer found issues:\n{notes}");
+                write_failure_record(&repo_path, &pod_id, &task, &notes, &diff);
                 emit_pod(
                     &app, &pod_id, "reviewing", "step",
                     &format!("Review found issues — round {} of {MAX_ROUNDS}.", round + 1),

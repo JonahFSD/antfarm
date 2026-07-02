@@ -11,3 +11,5 @@ src-tauri/gen/
 .claude/
 .gstack/
 evals/results/
+evals/failures/
+evals/candidates/
