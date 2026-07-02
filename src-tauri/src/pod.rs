@@ -157,14 +157,14 @@ fn git_diff_head(repo_path: &str) -> String {
 // working tree/files. Builder writes, the gate, and git diff HEAD all happen
 // there; only the final commit needs to make it back to the real repo.
 
-fn create_worktree(repo_path: &str, pod_id: &str) -> Result<String, String> {
+fn create_worktree_at(repo_path: &str, ref_name: &str, label: &str) -> Result<String, String> {
     let _ = std::process::Command::new("git")
         .args(["-C", repo_path, "worktree", "prune"])
         .status();
-    let dir = std::env::temp_dir().join(format!("antfarm-pod-{pod_id}"));
+    let dir = std::env::temp_dir().join(format!("antfarm-{label}"));
     let dir_str = dir.to_string_lossy().into_owned();
     let out = std::process::Command::new("git")
-        .args(["-C", repo_path, "worktree", "add", "--detach", &dir_str, "HEAD"])
+        .args(["-C", repo_path, "worktree", "add", "--detach", &dir_str, ref_name])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -174,6 +174,10 @@ fn create_worktree(repo_path: &str, pod_id: &str) -> Result<String, String> {
         ));
     }
     Ok(dir_str)
+}
+
+fn create_worktree(repo_path: &str, pod_id: &str) -> Result<String, String> {
+    create_worktree_at(repo_path, "HEAD", &format!("pod-{pod_id}"))
 }
 
 fn remove_worktree(repo_path: &str, worktree_dir: &str) {
@@ -211,26 +215,37 @@ fn commit_and_anchor(worktree_dir: &str, pod_id: &str, message: &str) -> Result<
     Ok(branch)
 }
 
-/// Fast-forwards repo_path's checked-out branch onto a pod's anchored commit.
-/// Refuses (returns Err) instead of forcing when the merge would not be a
-/// fast-forward, so approve-and-push never silently overwrites work that
-/// landed on repo_path after this pod's worktree was created.
-pub fn merge_pod_branch(repo_path: &str, branch: &str) -> Result<String, String> {
-    let merge = std::process::Command::new("git")
-        .args(["-C", repo_path, "merge", "--ff-only", branch])
+fn try_ff_only(repo_path: &str, target: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["-C", repo_path, "merge", "--ff-only", target])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn current_head_sha(repo_path: &str) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", repo_path, "rev-parse", "HEAD"])
         .output()
         .map_err(|e| e.to_string())?;
-    if !merge.status.success() {
+    if !out.status.success() {
         return Err(format!(
-            "non-fast-forward: {repo_path}'s branch moved since this pod started, so {branch} \
-             could not be fast-forwarded in. Rebase/merge manually, then delete the pod branch \
-             with `git -C {repo_path} branch -d {branch}`.\n\ngit said: {}",
-            String::from_utf8_lossy(&merge.stderr).trim()
+            "could not read HEAD in {repo_path}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    // The commit now lives on the real branch — the pod's temp ref can go.
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The commit now lives on repo_path's checked-out branch (via plain
+/// fast-forward or rebase-then-fast-forward) — the pod's temp branch is
+/// redundant. Force-delete (`-D`, not `-d`): after a rebase the original
+/// branch's commit is content-equivalent but not an ancestor of the merged
+/// commit (rebase creates new commit objects), so `-d`'s ancestry safety
+/// check would incorrectly refuse to remove it.
+fn finish_after_merge(repo_path: &str, branch: &str) -> Result<String, String> {
     let _ = std::process::Command::new("git")
-        .args(["-C", repo_path, "branch", "-d", branch])
+        .args(["-C", repo_path, "branch", "-D", branch])
         .output();
     std::process::Command::new("git")
         .args(["-C", repo_path, "rev-parse", "--short", "HEAD"])
@@ -239,6 +254,67 @@ pub fn merge_pod_branch(repo_path: &str, branch: &str) -> Result<String, String>
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .ok_or_else(|| "merged, but could not read HEAD".to_string())
+}
+
+/// Lands a pod's anchored commit on repo_path's checked-out branch.
+///
+/// Tries a plain fast-forward first (the common case: nothing else landed
+/// since this pod's worktree was created). If that fails because repo_path
+/// moved, rebases the pod's branch onto repo_path's current tip in an
+/// isolated scratch worktree — so concurrent same-repo pods whose file
+/// changes don't overlap still land automatically — then fast-forwards the
+/// rebased result in. Only refuses (returns Err, branch preserved) when the
+/// rebase hits a real content conflict, or in the rare case repo_path moves
+/// again in the brief window between the rebase and the follow-up merge;
+/// either way this never force-merges, so nothing is silently overwritten.
+pub fn merge_pod_branch(repo_path: &str, branch: &str) -> Result<String, String> {
+    if try_ff_only(repo_path, branch) {
+        return finish_after_merge(repo_path, branch);
+    }
+
+    let head_sha = current_head_sha(repo_path)?;
+    let label = branch.replace('/', "-");
+    let worktree_dir = create_worktree_at(repo_path, branch, &format!("rebase-{label}"))?;
+
+    let rebase = std::process::Command::new("git")
+        .args(["-C", &worktree_dir, "rebase", &head_sha])
+        .output()
+        .map_err(|e| e.to_string())?;
+
+    if !rebase.status.success() {
+        let stderr = String::from_utf8_lossy(&rebase.stderr).trim().to_string();
+        // Abort cleanly so the scratch worktree isn't left mid-rebase before removal.
+        let _ = std::process::Command::new("git")
+            .args(["-C", &worktree_dir, "rebase", "--abort"])
+            .output();
+        remove_worktree(repo_path, &worktree_dir);
+        return Err(format!(
+            "conflict: {branch} could not be rebased cleanly onto {repo_path}'s current tip — \
+             a real content conflict, not just a race. The commit is preserved on {branch}; \
+             resolve manually (e.g. `git -C {repo_path} rebase {branch}` and fix conflicts, or \
+             merge by hand), then delete the pod branch.\n\ngit said: {stderr}"
+        ));
+    }
+
+    let new_sha = std::process::Command::new("git")
+        .args(["-C", &worktree_dir, "rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    let result = match new_sha {
+        Some(sha) if try_ff_only(repo_path, &sha) => finish_after_merge(repo_path, branch),
+        Some(_) => Err(format!(
+            "non-fast-forward: {repo_path} moved again while rebasing {branch}. The commit is \
+             preserved on {branch} — retry, or merge manually."
+        )),
+        None => Err("rebase succeeded but could not read the new HEAD".to_string()),
+    };
+
+    // Always clean up the scratch worktree, whichever branch above returned.
+    remove_worktree(repo_path, &worktree_dir);
+    result
 }
 
 // ── Terminal result ───────────────────────────────────────────────────────────
