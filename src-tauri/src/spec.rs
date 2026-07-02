@@ -6,7 +6,7 @@
 
 use crate::agents::{expand_tilde, spawn_agent_run, AgentRunState};
 use crate::dispatch::DispatchState;
-use crate::pod::{pod_loop, PodTerminal};
+use crate::pod::{merge_pod_branch, pod_loop, PodTerminal};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::process::Child;
@@ -343,8 +343,11 @@ pub fn spec_loop(
         );
 
         match terminal {
-            PodTerminal::ReadyToPush { commit_msg, .. } => {
-                match commit_local_impl(&repo_path, &commit_msg) {
+            PodTerminal::ReadyToPush { branch, .. } => {
+                // The item's pod already committed inside its isolated worktree
+                // and anchored the commit to `branch`; land it in the real repo
+                // with a fast-forward-only merge before moving to the next item.
+                match merge_pod_branch(&repo_path, &branch) {
                     Ok(hash) => {
                         statuses[i].status = "done".to_string();
                         statuses[i].commit_hash = Some(hash.clone());

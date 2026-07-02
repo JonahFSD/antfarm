@@ -914,6 +914,7 @@ function InlineForgePod({
           commitMsg={pod.terminal.commitMsg}
           diff={pod.terminal.diff}
           reviewerNote={pod.terminal.reviewerNote}
+          branch={pod.terminal.branch}
           pushed={pod.pushed}
           onPush={onPush}
         />

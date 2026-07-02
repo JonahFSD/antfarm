@@ -22,6 +22,7 @@ export interface PodTerminalReady {
   commitMsg: string;
   diff: string;
   reviewerNote?: string;
+  branch: string;
 }
 
 export interface PodTerminalNeedsYou {
@@ -176,6 +177,7 @@ export function PodDoneCard({
   commitMsg,
   diff,
   reviewerNote,
+  branch,
   pushed,
   hasCumulativeDiff = false,
   onPush,
@@ -184,6 +186,7 @@ export function PodDoneCard({
   commitMsg: string;
   diff: string;
   reviewerNote?: string;
+  branch: string;
   pushed: boolean;
   hasCumulativeDiff?: boolean;
   onPush: () => void;
@@ -197,7 +200,7 @@ export function PodDoneCard({
     setPushing(true);
     setPushError(null);
     try {
-      await invoke("builder_commit_push", { repoPath, commitMessage: commitMsg });
+      await invoke("builder_commit_push", { repoPath, commitMessage: commitMsg, branch });
       onPush();
     } catch (e) {
       setPushError(String(e));

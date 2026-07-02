@@ -43,6 +43,11 @@ pub struct PodStreamEvent {
     /// emitted) is visible because this field will be empty or absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer_note: Option<String>,
+    /// Branch ref anchoring the pod's worktree commit in the real repo
+    /// (see PodTerminal::ReadyToPush) — populated on ready_to_push only.
+    /// The frontend passes this back into builder_commit_push at approve time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -69,6 +74,21 @@ fn emit_pod(
     diff: Option<String>,
     reviewer_note: Option<String>,
 ) {
+    emit_pod_ready(app, pod_id, step, kind, text, commit_msg, diff, reviewer_note, None);
+}
+
+/// Like emit_pod, plus the branch ref — only the ready_to_push emit needs it.
+fn emit_pod_ready(
+    app: &AppHandle,
+    pod_id: &str,
+    step: &str,
+    kind: &str,
+    text: &str,
+    commit_msg: Option<String>,
+    diff: Option<String>,
+    reviewer_note: Option<String>,
+    branch: Option<String>,
+) {
     let _ = app.emit(
         "pod-stream",
         PodStreamEvent {
@@ -79,6 +99,7 @@ fn emit_pod(
             commit_msg,
             diff,
             reviewer_note,
+            branch,
         },
     );
     eprintln!("[STEP]\t{}\t{}", step, text);
@@ -130,6 +151,96 @@ fn git_diff_head(repo_path: &str) -> String {
         .unwrap_or_else(|e| format!("(git diff failed: {e})"))
 }
 
+// ── Worktree isolation ────────────────────────────────────────────────────────
+// Each pod run gets its own disposable `git worktree` (same pattern the eval
+// runner uses) so concurrent pods on the SAME repo never fight over the same
+// working tree/files. Builder writes, the gate, and git diff HEAD all happen
+// there; only the final commit needs to make it back to the real repo.
+
+fn create_worktree(repo_path: &str, pod_id: &str) -> Result<String, String> {
+    let _ = std::process::Command::new("git")
+        .args(["-C", repo_path, "worktree", "prune"])
+        .status();
+    let dir = std::env::temp_dir().join(format!("antfarm-pod-{pod_id}"));
+    let dir_str = dir.to_string_lossy().into_owned();
+    let out = std::process::Command::new("git")
+        .args(["-C", repo_path, "worktree", "add", "--detach", &dir_str, "HEAD"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(dir_str)
+}
+
+fn remove_worktree(repo_path: &str, worktree_dir: &str) {
+    let out = std::process::Command::new("git")
+        .args(["-C", repo_path, "worktree", "remove", "--force", worktree_dir])
+        .output();
+    if !out.map(|o| o.status.success()).unwrap_or(false) {
+        eprintln!("[pod] warning: git worktree remove failed for {worktree_dir}, cleaning up manually");
+        let _ = std::fs::remove_dir_all(worktree_dir);
+        let _ = std::process::Command::new("git")
+            .args(["-C", repo_path, "worktree", "prune"])
+            .status();
+    }
+}
+
+/// Commits whatever the Builder wrote inside the worktree and anchors it to a
+/// plain branch ref so the commit survives `git worktree remove` — worktrees
+/// share the repo's object store, but a detached-HEAD commit with no ref
+/// pointing at it would be orphaned (and eventually gc'd) once the worktree
+/// directory is gone. approve-and-push later fast-forwards this branch into
+/// the real repo (see merge_pod_branch).
+fn commit_and_anchor(worktree_dir: &str, pod_id: &str, message: &str) -> Result<String, String> {
+    crate::spec::commit_local_impl(worktree_dir, message)?;
+    let branch = format!("antfarm/{pod_id}");
+    let out = std::process::Command::new("git")
+        .args(["-C", worktree_dir, "branch", &branch])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "commit succeeded but failed to anchor it to branch {branch}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(branch)
+}
+
+/// Fast-forwards repo_path's checked-out branch onto a pod's anchored commit.
+/// Refuses (returns Err) instead of forcing when the merge would not be a
+/// fast-forward, so approve-and-push never silently overwrites work that
+/// landed on repo_path after this pod's worktree was created.
+pub fn merge_pod_branch(repo_path: &str, branch: &str) -> Result<String, String> {
+    let merge = std::process::Command::new("git")
+        .args(["-C", repo_path, "merge", "--ff-only", branch])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !merge.status.success() {
+        return Err(format!(
+            "non-fast-forward: {repo_path}'s branch moved since this pod started, so {branch} \
+             could not be fast-forwarded in. Rebase/merge manually, then delete the pod branch \
+             with `git -C {repo_path} branch -d {branch}`.\n\ngit said: {}",
+            String::from_utf8_lossy(&merge.stderr).trim()
+        ));
+    }
+    // The commit now lives on the real branch — the pod's temp ref can go.
+    let _ = std::process::Command::new("git")
+        .args(["-C", repo_path, "branch", "-d", branch])
+        .output();
+    std::process::Command::new("git")
+        .args(["-C", repo_path, "rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .ok_or_else(|| "merged, but could not read HEAD".to_string())
+}
+
 // ── Terminal result ───────────────────────────────────────────────────────────
 
 /// Returned by pod_loop so callers (spec_loop) can act on the outcome.
@@ -138,6 +249,10 @@ pub enum PodTerminal {
         commit_msg: String,
         diff: String,
         reviewer_note: String,
+        /// Branch ref (in the ORIGINAL repo, not the now-removed worktree)
+        /// anchoring the pod's commit. approve-and-push fast-forwards this
+        /// into the repo's checked-out branch via merge_pod_branch.
+        branch: String,
     },
     NeedsYou {
         reason: String,
@@ -146,7 +261,48 @@ pub enum PodTerminal {
 
 // ── Pod state machine ─────────────────────────────────────────────────────────
 
+/// Entry point: creates this pod's isolated worktree, runs the state machine
+/// inside it, and tears the worktree down before returning — on ReadyToPush,
+/// NeedsYou, or any early error alike, so disposable checkouts never leak.
 pub fn pod_loop(
+    app: AppHandle,
+    claude_path: String,
+    children: Arc<Mutex<HashMap<String, Child>>>,
+    reasons: Arc<Mutex<HashMap<String, &'static str>>>,
+    pod_id: String,
+    repo_path: String,
+    task: String,
+    context: Option<String>,
+) -> PodTerminal {
+    let worktree_dir = match create_worktree(&repo_path, &pod_id) {
+        Ok(d) => d,
+        Err(e) => {
+            let reason = format!("Failed to create isolated worktree: {e}");
+            emit_pod(&app, &pod_id, "planning", "needs_you", &reason, None, None, None);
+            return PodTerminal::NeedsYou { reason };
+        }
+    };
+    eprintln!("[pod] {pod_id} worktree={worktree_dir} (repo={repo_path})");
+
+    let terminal = pod_loop_inner(
+        app,
+        claude_path,
+        children,
+        reasons,
+        pod_id.clone(),
+        worktree_dir.clone(),
+        task,
+        context,
+    );
+
+    remove_worktree(&repo_path, &worktree_dir);
+    terminal
+}
+
+/// State machine body — operates entirely inside `repo_path`, which the
+/// caller (pod_loop) always passes as this pod's disposable worktree, never
+/// the real repo checkout.
+fn pod_loop_inner(
     app: AppHandle,
     claude_path: String,
     children: Arc<Mutex<HashMap<String, Child>>>,
@@ -328,9 +484,21 @@ pub fn pod_loop(
         match parse_review(&review_text) {
             Ok(()) => {
                 // READY TO PUSH ───────────────────────────────────────────────
+                // Capture the diff before committing — git diff HEAD goes empty
+                // the moment the commit lands.
                 let final_diff = git_diff_head(&repo_path);
-                eprintln!("[pod] {pod_id} READY TO PUSH - commit='{last_commit_msg}'");
-                emit_pod(
+
+                let branch = match commit_and_anchor(&repo_path, &pod_id, &last_commit_msg) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let reason = format!("Failed to commit inside the worktree: {e}");
+                        emit_pod(&app, &pod_id, "reviewing", "needs_you", &reason, None, None, None);
+                        return PodTerminal::NeedsYou { reason };
+                    }
+                };
+
+                eprintln!("[pod] {pod_id} READY TO PUSH - commit='{last_commit_msg}' branch={branch}");
+                emit_pod_ready(
                     &app,
                     &pod_id,
                     "ready_to_push",
@@ -339,11 +507,13 @@ pub fn pod_loop(
                     Some(last_commit_msg.clone()),
                     Some(final_diff.clone()),
                     Some(review_text.clone()),
+                    Some(branch.clone()),
                 );
                 return PodTerminal::ReadyToPush {
                     commit_msg: last_commit_msg,
                     diff: final_diff,
                     reviewer_note: review_text,
+                    branch,
                 };
             }
             Err(notes) => {

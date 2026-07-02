@@ -14,6 +14,10 @@ export interface ForgeTurnTerminalReady {
   commitMsg: string;
   diff: string;
   reviewerNote?: string;
+  // Branch ref anchoring the pod's worktree commit in the real repo — passed
+  // back into builder_commit_push at approve time so it can fast-forward the
+  // commit in and push, instead of assuming uncommitted files sit in repoPath.
+  branch: string;
 }
 
 export interface ForgeTurnTerminalNeedsYou {

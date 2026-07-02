@@ -481,7 +481,7 @@ fn save_settings(settings: Settings) -> Result<(), String> {
 // ── Builder commit/push ───────────────────────────────────────────────────────
 
 #[tauri::command]
-fn builder_commit_push(repo_path: String, commit_message: String) -> Result<String, String> {
+fn builder_commit_push(repo_path: String, commit_message: String, branch: String) -> Result<String, String> {
     let path = std::path::Path::new(&repo_path);
     if !path.is_dir() {
         return Err(format!("not a directory: {repo_path}"));
@@ -489,21 +489,11 @@ fn builder_commit_push(repo_path: String, commit_message: String) -> Result<Stri
     if !path.join(".git").exists() {
         return Err("not a git repository".into());
     }
-    let add = std::process::Command::new("git")
-        .args(["-C", &repo_path, "add", "-A"])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !add.status.success() {
-        return Err(format!("git add failed: {}", String::from_utf8_lossy(&add.stderr)));
-    }
-    let commit = std::process::Command::new("git")
-        .args(["-C", &repo_path, "commit", "-m", &commit_message])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !commit.status.success() {
-        let err = String::from_utf8_lossy(&commit.stderr);
-        return Err(format!("git commit failed: {err}"));
-    }
+    // The pod already committed inside its isolated worktree and anchored the
+    // commit to `branch`; land it here with a fast-forward-only merge (refuses
+    // instead of forcing if repo_path moved since the worktree was created),
+    // then push.
+    pod::merge_pod_branch(&repo_path, &branch)?;
     let push = std::process::Command::new("git")
         .args(["-C", &repo_path, "push"])
         .output()
@@ -2533,8 +2523,12 @@ fn run_cli(args: &[String], ctx: tauri::Context) {
             let pod_id = pod::new_pod_id();
 
             match pod::pod_loop(handle, claude_path, children, reasons, pod_id, repo_path.clone(), task, None) {
-                pod::PodTerminal::ReadyToPush { commit_msg, diff, reviewer_note } => {
-                    match spec::commit_local_impl(&repo_path, &commit_msg) {
+                pod::PodTerminal::ReadyToPush { commit_msg, diff, reviewer_note, branch } => {
+                    // The pod already committed inside its isolated worktree and
+                    // anchored the commit to `branch`; bring it into the real repo
+                    // with a fast-forward-only merge (refuses instead of forcing
+                    // if repo_path moved since the worktree was created).
+                    match pod::merge_pod_branch(&repo_path, &branch) {
                         Ok(hash) => {
                             println!("Committed locally: {hash}\n");
                             println!("Commit message: {commit_msg}\n");
@@ -2543,7 +2537,7 @@ fn run_cli(args: &[String], ctx: tauri::Context) {
                             std::process::exit(0);
                         }
                         Err(e) => {
-                            eprintln!("commit failed: {e}");
+                            eprintln!("commit ready but could not land in {repo_path}: {e}");
                             std::process::exit(1);
                         }
                     }

@@ -196,6 +196,7 @@ function CompletedTurnView({
           commitMsg={turn.terminal.commitMsg}
           diff={turn.terminal.diff}
           reviewerNote={turn.terminal.reviewerNote}
+          branch={turn.terminal.branch}
           pushed={turn.pushed}
           hasCumulativeDiff={false}
           onPush={() => onPushed(turn.id)}
@@ -245,6 +246,7 @@ function ActiveTurnView({
           commitMsg={turn.terminal.commitMsg}
           diff={turn.terminal.diff}
           reviewerNote={turn.terminal.reviewerNote}
+          branch={turn.terminal.branch}
           pushed={turn.pushed}
           hasCumulativeDiff={turn.hasCumulativeDiff}
           onPush={onPushed}

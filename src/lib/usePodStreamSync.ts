@@ -21,6 +21,7 @@ interface PodStreamPayload {
   commitMsg?: string;
   diff?: string;
   reviewerNote?: string;
+  branch?: string;
 }
 
 interface AgentStreamPayload {
@@ -59,6 +60,7 @@ export function usePodStreamSync(): void {
           commitMsg: p.commitMsg ?? "",
           diff: p.diff ?? "",
           reviewerNote: p.reviewerNote,
+          branch: p.branch ?? "",
         };
         finalizeAndPersistPod(p.podId, terminal, "reviewer");
       } else if (p.kind === "needs_you") {
