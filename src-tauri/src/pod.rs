@@ -151,6 +151,50 @@ fn git_diff_head(repo_path: &str) -> String {
         .unwrap_or_else(|e| format!("(git diff failed: {e})"))
 }
 
+// ── Repo context pack (CONTEXT.md injection) ─────────────────────────────────
+// Spec: /Users/connordore/Desktop/antfarm-memory/tools-built/ant-farm/context-packs-spec.md
+// In-repo, versioned lessons file at <repo>/CONTEXT.md. Absence = current
+// behavior unchanged — this is a pure addition, never required.
+
+const CONTEXT_PACK_HEADER: &str = "== REPO CONTEXT PACK (read first) ==";
+const CONTEXT_PACK_MAX_LINES: usize = 120;
+// ~1,500 tokens at a ~4 chars/token rule of thumb.
+const CONTEXT_PACK_MAX_CHARS: usize = 1500 * 4;
+
+/// Reads `<repo_path>/CONTEXT.md` if present and enforces the spec's hard cap
+/// (120 lines / ~1,500 tokens — whichever is hit first), truncating with a
+/// visible note so an over-budget pack is obvious rather than silently cut.
+/// Returns None when no pack exists.
+fn read_context_pack(repo_path: &str) -> Option<String> {
+    let path = std::path::Path::new(repo_path).join("CONTEXT.md");
+    let raw = std::fs::read_to_string(&path).ok()?;
+
+    let mut lines: Vec<&str> = raw.lines().collect();
+    let mut truncated = false;
+    if lines.len() > CONTEXT_PACK_MAX_LINES {
+        lines.truncate(CONTEXT_PACK_MAX_LINES);
+        truncated = true;
+    }
+
+    let mut body = lines.join("\n");
+    if body.len() > CONTEXT_PACK_MAX_CHARS {
+        let mut cut = CONTEXT_PACK_MAX_CHARS;
+        while cut > 0 && !body.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        body.truncate(cut);
+        truncated = true;
+    }
+
+    if truncated {
+        body.push_str(
+            "\n\n[CONTEXT.md truncated to the ~120 line / ~1,500 token budget — the distiller owes this pack a prune.]",
+        );
+    }
+
+    Some(format!("{CONTEXT_PACK_HEADER}\n{body}"))
+}
+
 // ── Worktree isolation ────────────────────────────────────────────────────────
 // Each pod run gets its own disposable `git worktree` (same pattern the eval
 // runner uses) so concurrent pods on the SAME repo never fight over the same
@@ -460,6 +504,23 @@ fn pod_loop_inner(
     clear_agent_session_id(&builder_session_key);
 
     eprintln!("[pod] {pod_id} started - repo={repo_path}");
+
+    // ── CONTEXT PACK ─────────────────────────────────────────────────────────
+    // <repo_path>/CONTEXT.md, if present, is prepended ahead of any existing
+    // conversation context so it flows into the Planner's plan — and from
+    // there into what the Builder and Reviewer see, since both of their
+    // prompts already include the plan text. Absence = current behavior
+    // unchanged.
+    let context = match read_context_pack(&repo_path) {
+        Some(pack) => {
+            eprintln!("[pod] {pod_id} injecting CONTEXT.md ({} chars)", pack.len());
+            Some(match context {
+                Some(ctx) => format!("{pack}\n\n{ctx}"),
+                None => pack,
+            })
+        }
+        None => context,
+    };
 
     // ── PLAN ─────────────────────────────────────────────────────────────────
     emit_pod(&app, &pod_id, "planning", "start", "Planning the change…", None, None, None);
