@@ -660,7 +660,6 @@ fn pod_loop_inner(
             }
             Err(notes) => {
                 fix_notes = format!("Reviewer found issues:\n{notes}");
-                write_failure_record(&repo_path, &pod_id, &task, &notes, &diff);
                 emit_pod(
                     &app, &pod_id, "reviewing", "step",
                     &format!("Review found issues — round {} of {MAX_ROUNDS}.", round + 1),
