@@ -15,6 +15,11 @@ const ANTFARM_BIN =
   process.env.ANTFARM_BIN ||
   "/Users/connordore/Desktop/antfarm/src-tauri/target/release/ant-farm";
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS) || 5000;
+// Pods run in isolated worktrees now (see pod.rs), so multiple forge/spec/
+// delegate jobs can build concurrently without clobbering each other. Small
+// default to protect the Mac and Claude rate limits — concurrent agent
+// processes multiply both.
+const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT) || 2);
 
 // Chat (Agents tab): how far back to pull prior messages as context, and how
 // long messages live before periodic cleanup deletes them.
@@ -175,26 +180,50 @@ async function processApproval() {
   return true;
 }
 
-// Chat jobs (Agents tab) are handled ahead of forge/spec/delegate so
-// conversation stays snappy even when a long pod/spec run is queued behind
-// it — the poller is still strictly one job at a time overall.
-async function processChatQueued() {
-  const { data: rows, error } = await supabase
+// Atomically claims one queued job, optionally filtered by kind. Several
+// concurrent claim attempts (one per open pool slot) can race to grab from
+// the same small candidate batch — a plain select-then-update would let two
+// slots both pick up the same row, so the actual claim is a conditional
+// update (status='queued' -> 'running' only if it's still 'queued'), which
+// Postgres resolves atomically. A candidate that loses the race just falls
+// through to the next one.
+async function tryClaimJob(kind) {
+  let query = supabase
     .from("jobs")
-    .select("*")
+    .select("id")
     .eq("status", "queued")
-    .eq("kind", "chat")
     .order("created_at", { ascending: true })
-    .limit(1);
+    .limit(5);
+  if (kind) query = query.eq("kind", kind);
 
+  const { data: candidates, error } = await query;
   if (error) {
-    log("chat queued query failed:", error.message);
-    return false;
+    log(`${kind || "queued"} query failed:`, error.message);
+    return null;
   }
-  const job = rows && rows[0];
-  if (!job) return false;
 
-  await setJob(job.id, { status: "running" });
+  for (const row of candidates || []) {
+    const { data: claimed, error: claimError } = await supabase
+      .from("jobs")
+      .update({ status: "running" })
+      .eq("id", row.id)
+      .eq("status", "queued")
+      .select()
+      .maybeSingle();
+    if (claimError) {
+      log(`failed to claim job ${row.id}:`, claimError.message);
+      continue;
+    }
+    if (claimed) return claimed;
+    // else: another slot claimed it between our select and update — try the next candidate.
+  }
+  return null;
+}
+
+// Chat jobs (Agents tab) are claimed ahead of forge/spec/delegate so
+// conversation stays snappy even when long pod/spec runs are already using
+// up the pool's other slots.
+async function runChatJob(job) {
   log(`job ${job.id} [chat] agent=${job.agent} -> running`);
 
   const sinceIso = new Date(Date.now() - CHAT_MEMORY_HOURS * 3600 * 1000).toISOString();
@@ -208,7 +237,7 @@ async function processChatQueued() {
   if (historyError) {
     await setJob(job.id, { status: "error", error: historyError.message });
     log(`job ${job.id} -> error (history fetch failed): ${historyError.message}`);
-    return true;
+    return;
   }
 
   const transcript = (history || [])
@@ -227,29 +256,9 @@ async function processChatQueued() {
     await setJob(job.id, { status: "error", error: text });
     log(`job ${job.id} -> error: ${text}`);
   }
-
-  return true;
 }
 
-async function processQueued() {
-  const handledChat = await processChatQueued();
-  if (handledChat) return true;
-
-  const { data: rows, error } = await supabase
-    .from("jobs")
-    .select("*")
-    .eq("status", "queued")
-    .order("created_at", { ascending: true })
-    .limit(1);
-
-  if (error) {
-    log("queued query failed:", error.message);
-    return false;
-  }
-  const job = rows && rows[0];
-  if (!job) return false;
-
-  await setJob(job.id, { status: "running" });
+async function runQueuedJob(job) {
   log(`job ${job.id} [${job.kind}] repo=${job.repo} -> running`);
 
   let args;
@@ -262,7 +271,7 @@ async function processQueued() {
   } else {
     await setJob(job.id, { status: "error", error: `unknown job kind: ${job.kind}` });
     log(`job ${job.id} -> error (unknown kind ${job.kind})`);
-    return true;
+    return;
   }
 
   try {
@@ -291,8 +300,41 @@ async function processQueued() {
     await setJob(job.id, { status: "error", error: text });
     log(`job ${job.id} -> error: ${text}`);
   }
+}
 
-  return true;
+// Pool of currently in-flight job runs (chat + forge/spec/delegate combined),
+// capped at MAX_CONCURRENT. Each entry is a promise that resolves when that
+// job finishes; the per-job try/catch above means a failing job just updates
+// its own row to "error" — it never rejects, so a bug that somehow escapes it
+// is caught here too rather than becoming an unhandled rejection that could
+// take down the poller.
+const activeJobs = new Set();
+
+function launchJob(job, runner) {
+  const p = runner(job).catch((err) => {
+    log(`job ${job.id} -> unexpected error: ${err.message || err}`);
+  });
+  activeJobs.add(p);
+  p.finally(() => activeJobs.delete(p));
+}
+
+// Fills open pool slots with newly claimed jobs — chat jobs first (so
+// conversation stays snappy), then forge/spec/delegate. Stops as soon as the
+// pool is full or there's nothing left to claim.
+async function fillJobSlots() {
+  while (activeJobs.size < MAX_CONCURRENT) {
+    const chatJob = await tryClaimJob("chat");
+    if (chatJob) {
+      launchJob(chatJob, runChatJob);
+      continue;
+    }
+    const job = await tryClaimJob();
+    if (job) {
+      launchJob(job, runQueuedJob);
+      continue;
+    }
+    break; // nothing queued right now
+  }
 }
 
 // Spawns the antfarm binary and streams stderr line-by-line, watching for
@@ -338,13 +380,21 @@ function runAntfarmStreamed(args, jobId) {
 }
 
 async function tick() {
+  // Approvals first, every tick — pushes are a single fast `git push`, so
+  // there's no reason to let them wait behind job-slot filling.
   try {
-    const pushed = await processApproval();
-    if (pushed) return;
-
-    await processQueued();
+    await processApproval();
   } catch (err) {
-    log("unexpected error in poll tick:", err.message || err);
+    log("unexpected error in poll tick (approval):", err.message || err);
+  }
+
+  // Launching a job here means claiming it and kicking off its promise —
+  // fillJobSlots itself never awaits a job's completion, so this stays fast
+  // even when the pool is running long forge/spec builds.
+  try {
+    await fillJobSlots();
+  } catch (err) {
+    log("unexpected error in poll tick (fill slots):", err.message || err);
   }
 }
 
@@ -363,9 +413,10 @@ async function main() {
     cleanupMessages().catch((e) => log("message cleanup error:", e.message || e));
   }, REPO_SCAN_INTERVAL_MS);
 
-  // Run a single job at a time: the pod loop clears a shared builder session,
-  // so concurrent runs would clobber each other. Each tick fully awaits
-  // before the next is scheduled.
+  log(`up to ${MAX_CONCURRENT} job(s) run concurrently — pods build in isolated worktrees (see pod.rs).`);
+
+  // Each tick claims as many queued jobs as there's room for in the pool and
+  // moves on; running jobs finish asynchronously and free their slot when done.
   for (;;) {
     await tick();
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
