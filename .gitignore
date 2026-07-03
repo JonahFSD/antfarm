@@ -13,3 +13,5 @@ src-tauri/gen/
 evals/results/
 evals/failures/
 evals/candidates/
+evals/runs/
+evals/context-proposals/
