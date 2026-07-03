@@ -1,14 +1,53 @@
 #!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { createClient } from "@supabase/supabase-js";
+import { config as loadEnv } from "dotenv";
 import { z } from "zod";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 
 const execFileAsync = promisify(execFile);
+
+// Load mcp-server/.env explicitly (not process cwd) since Claude Code /
+// Cowork may launch this from an arbitrary working directory.
+loadEnv({ path: path.join(path.dirname(fileURLToPath(import.meta.url)), ".env") });
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const supabase =
+  SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
+    ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false } })
+    : null;
+
+if (!supabase) {
+  console.error(
+    "[antfarm-engine] warning: missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in mcp-server/.env. " +
+      "dispatch_* / get_job / list_jobs / approve_job tools will report this error when called."
+  );
+}
+
+function requireSupabase() {
+  if (!supabase) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: "Supabase is not configured — set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in mcp-server/.env (see .env.example).",
+        },
+      ],
+    };
+  }
+  return null;
+}
+
+function textResult(value) {
+  return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] };
+}
 
 const ANTFARM_BIN =
   process.env.ANTFARM_BIN ||
@@ -157,6 +196,150 @@ server.tool(
       const text = [err.stdout, err.stderr].filter(Boolean).join("\n") || err.message;
       return { content: [{ type: "text", text }] };
     }
+  }
+);
+
+// --- Async dispatch tools -------------------------------------------------
+// These insert/read the Supabase `jobs` table only — they never shell the
+// antfarm binary and never wait for a job to finish. The Mac poller
+// (engine-queue/poller) claims queued jobs and runs them in the background.
+
+server.tool(
+  "dispatch_forge",
+  "Queue a Forge Planner/Builder/Reviewer pod run for a coding task. Returns " +
+    "immediately with a job id — the job runs in the BACKGROUND via the Mac poller, " +
+    "not in this call. The pod COMMITS LOCALLY ONLY and never pushes. Poll progress " +
+    "with get_job, then call approve_job (the poller pushes once you do).",
+  {
+    repo: z.string().describe("Repo name (resolved under ~/Desktop/<name>) or an absolute/~ path"),
+    task: z.string().describe("The coding task for the pod to complete"),
+  },
+  async ({ repo, task }) => {
+    const notReady = requireSupabase();
+    if (notReady) return notReady;
+    const { data, error } = await supabase
+      .from("jobs")
+      .insert({ repo, kind: "forge", task, status: "queued" })
+      .select("id")
+      .single();
+    if (error) return textResult(`failed to queue job: ${error.message}`);
+    return textResult({ id: data.id, status: "queued" });
+  }
+);
+
+server.tool(
+  "dispatch_spec",
+  "Queue a spec-mode run that auto-decomposes a broader scope into items and runs " +
+    "the pod loop on each. Returns immediately with a job id — the job runs in the " +
+    "BACKGROUND via the Mac poller, not in this call. Each green item is COMMITTED " +
+    "LOCALLY ONLY and never pushed. Poll progress with get_job, then call approve_job " +
+    "(the poller pushes once you do).",
+  {
+    repo: z.string().describe("Repo name (resolved under ~/Desktop/<name>) or an absolute/~ path"),
+    scope: z.string().describe("The broader scope to decompose and implement"),
+  },
+  async ({ repo, scope }) => {
+    const notReady = requireSupabase();
+    if (notReady) return notReady;
+    const { data, error } = await supabase
+      .from("jobs")
+      .insert({ repo, kind: "spec", task: scope, status: "queued" })
+      .select("id")
+      .single();
+    if (error) return textResult(`failed to queue job: ${error.message}`);
+    return textResult({ id: data.id, status: "queued" });
+  }
+);
+
+server.tool(
+  "dispatch_delegate",
+  "Queue a task for a read/connector agent (jack, clerk, scout, scribe, pulitzer, " +
+    "scholar) — research, drafting, or analysis, not code writes. Returns immediately " +
+    "with a job id — the job runs in the BACKGROUND via the Mac poller, not in this " +
+    "call. Delegate jobs don't touch a repo, so there is nothing to approve/push; poll " +
+    "the result with get_job.",
+  {
+    agent: z.string().describe("Agent id, e.g. jack, clerk, scout, scribe, pulitzer, scholar"),
+    task: z.string().describe("The task or question for the agent"),
+  },
+  async ({ agent, task }) => {
+    const notReady = requireSupabase();
+    if (notReady) return notReady;
+    const { data, error } = await supabase
+      .from("jobs")
+      .insert({ repo: "-", kind: "delegate", agent, task, status: "queued" })
+      .select("id")
+      .single();
+    if (error) return textResult(`failed to queue job: ${error.message}`);
+    return textResult({ id: data.id, status: "queued" });
+  }
+);
+
+server.tool(
+  "get_job",
+  "Look up the status of a job dispatched via dispatch_forge / dispatch_spec / " +
+    "dispatch_delegate. Pure Supabase read, no CLI call.",
+  {
+    id: z.string().describe("The job id returned by a dispatch_* tool"),
+  },
+  async ({ id }) => {
+    const notReady = requireSupabase();
+    if (notReady) return notReady;
+    const { data, error } = await supabase
+      .from("jobs")
+      .select("status, current_phase, steps, result_summary, reviewer_note, diff, commit_hash, error")
+      .eq("id", id)
+      .maybeSingle();
+    if (error) return textResult(`failed to fetch job ${id}: ${error.message}`);
+    if (!data) return textResult(`no job found with id ${id}`);
+    return textResult(data);
+  }
+);
+
+server.tool(
+  "list_jobs",
+  "List recent jobs (dispatched or otherwise) with id, kind, repo, status, a " +
+    "truncated task, and created_at. Pure Supabase read, no CLI call.",
+  {
+    limit: z.number().int().positive().max(100).optional().describe("Max jobs to return (default 15)"),
+  },
+  async ({ limit }) => {
+    const notReady = requireSupabase();
+    if (notReady) return notReady;
+    const { data, error } = await supabase
+      .from("jobs")
+      .select("id, kind, repo, status, task, created_at")
+      .order("created_at", { ascending: false })
+      .limit(limit ?? 15);
+    if (error) return textResult(`failed to list jobs: ${error.message}`);
+    const jobs = (data || []).map((j) => ({
+      ...j,
+      task: j.task && j.task.length > 120 ? `${j.task.slice(0, 120)}…` : j.task,
+    }));
+    return textResult(jobs);
+  }
+);
+
+server.tool(
+  "approve_job",
+  "Approve a job dispatched via dispatch_forge / dispatch_spec so the Mac poller " +
+    "pushes its local commit(s) to origin on its next tick. Only call this after the " +
+    "human has reviewed the diff (e.g. via get_job).",
+  {
+    id: z.string().describe("The job id to approve"),
+  },
+  async ({ id }) => {
+    const notReady = requireSupabase();
+    if (notReady) return notReady;
+    const { data, error } = await supabase
+      .from("jobs")
+      .update({ status: "approved" })
+      .eq("id", id)
+      .select("id, status")
+      .maybeSingle();
+    if (error) return textResult(`failed to approve job ${id}: ${error.message}`);
+    if (!data) return textResult(`no job found with id ${id}`);
+    return textResult(`job ${data.id} approved — the poller will push it shortly.`);
   }
 );
 
