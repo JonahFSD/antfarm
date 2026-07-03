@@ -394,15 +394,30 @@ struct FailureRecord<'a> {
     pod_id: &'a str,
 }
 
-/// Appends a failure record to `<engine repo>/evals/failures/<ts>.json`.
-/// Never returns an error to the caller — every failure mode is logged and
-/// swallowed so this can be called freely from the pod loop's hot path.
-fn write_failure_record(repo_path: &str, pod_id: &str, task: &str, detail: &str, diff: &str) {
-    let dir = engine_root().join("evals").join("failures");
+/// Appends `record` (already carrying its own `ts` field) to
+/// `<engine repo>/evals/<subdir>/<ts>.json`. Never returns an error to the
+/// caller — every failure mode is logged and swallowed so this can be called
+/// freely from the pod loop's hot path.
+fn write_eval_record<T: Serialize>(subdir: &str, pod_id: &str, ts: &str, record: &T) {
+    let dir = engine_root().join("evals").join(subdir);
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("[pod] {pod_id} warning: could not create evals/failures dir: {e}");
+        eprintln!("[pod] {pod_id} warning: could not create evals/{subdir} dir: {e}");
         return;
     }
+    let file_name = format!("{}.json", ts.replace([':', '.'], "-"));
+    let path = dir.join(file_name);
+    match serde_json::to_string_pretty(record) {
+        Ok(json) => {
+            if let Err(e) = std::fs::write(&path, json) {
+                eprintln!("[pod] {pod_id} warning: could not write {subdir} record to {path:?}: {e}");
+            }
+        }
+        Err(e) => eprintln!("[pod] {pod_id} warning: could not serialize {subdir} record: {e}"),
+    }
+}
+
+/// Appends a failure record to `<engine repo>/evals/failures/<ts>.json`.
+fn write_failure_record(repo_path: &str, pod_id: &str, task: &str, detail: &str, diff: &str) {
     let ts = chrono::Utc::now().to_rfc3339();
     let record = FailureRecord {
         ts: ts.clone(),
@@ -414,16 +429,49 @@ fn write_failure_record(repo_path: &str, pod_id: &str, task: &str, detail: &str,
         diff,
         pod_id,
     };
-    let file_name = format!("{}.json", ts.replace([':', '.'], "-"));
-    let path = dir.join(file_name);
-    match serde_json::to_string_pretty(&record) {
-        Ok(json) => {
-            if let Err(e) = std::fs::write(&path, json) {
-                eprintln!("[pod] {pod_id} warning: could not write failure record to {path:?}: {e}");
-            }
+    write_eval_record("failures", pod_id, &ts, &record);
+}
+
+// ── Run summary capture (nightly distiller input) ────────────────────────────
+// Best-effort, same posture as the failure capture above: never blocks the
+// pod. Feeds evals/distiller.mjs alongside the flywheel's failure records —
+// unlike those (Reviewer-FAIL only), this fires on EVERY terminal outcome
+// (ReadyToPush and NeedsYou alike) so the distiller can see the full day,
+// not just the escalations.
+
+#[derive(Serialize)]
+struct RunSummary<'a> {
+    ts: String,
+    repo: &'a str,
+    task: &'a str,
+    outcome: &'a str,
+    reviewer_verdict: &'a str,
+    commit_msg: &'a str,
+    pod_id: &'a str,
+}
+
+/// Appends a run summary to `<engine repo>/evals/runs/<ts>.json`. `repo_path`
+/// must be the REAL target repo (the caller's own path, not a pod's disposable
+/// worktree) — this is what the distiller groups runs by and writes proposals
+/// against, so it has to survive after the worktree is torn down.
+fn write_run_summary(repo_path: &str, pod_id: &str, task: &str, terminal: &PodTerminal) {
+    let ts = chrono::Utc::now().to_rfc3339();
+    let (outcome, reviewer_verdict, commit_msg) = match terminal {
+        PodTerminal::ReadyToPush { commit_msg, reviewer_note, .. } => {
+            ("ready_to_push", reviewer_note.as_str(), commit_msg.as_str())
         }
-        Err(e) => eprintln!("[pod] {pod_id} warning: could not serialize failure record: {e}"),
-    }
+        PodTerminal::NeedsYou { reason } => ("needs_you", reason.as_str(), ""),
+    };
+    let record = RunSummary {
+        ts: ts.clone(),
+        repo: repo_path,
+        task,
+        outcome,
+        reviewer_verdict,
+        commit_msg,
+        pod_id,
+    };
+    write_eval_record("runs", pod_id, &ts, &record);
 }
 
 // ── Terminal result ───────────────────────────────────────────────────────────
@@ -464,7 +512,9 @@ pub fn pod_loop(
         Err(e) => {
             let reason = format!("Failed to create isolated worktree: {e}");
             emit_pod(&app, &pod_id, "planning", "needs_you", &reason, None, None, None);
-            return PodTerminal::NeedsYou { reason };
+            let terminal = PodTerminal::NeedsYou { reason };
+            write_run_summary(&repo_path, &pod_id, &task, &terminal);
+            return terminal;
         }
     };
     eprintln!("[pod] {pod_id} worktree={worktree_dir} (repo={repo_path})");
@@ -476,17 +526,21 @@ pub fn pod_loop(
         reasons,
         pod_id.clone(),
         worktree_dir.clone(),
-        task,
+        repo_path.clone(),
+        task.clone(),
         context,
     );
 
     remove_worktree(&repo_path, &worktree_dir);
+    write_run_summary(&repo_path, &pod_id, &task, &terminal);
     terminal
 }
 
 /// State machine body — operates entirely inside `repo_path`, which the
 /// caller (pod_loop) always passes as this pod's disposable worktree, never
-/// the real repo checkout.
+/// the real repo checkout. `real_repo_path` is that real checkout's path,
+/// threaded through only so failure records can cite a repo that still
+/// exists after this pod's worktree is torn down — never used for file I/O.
 fn pod_loop_inner(
     app: AppHandle,
     claude_path: String,
@@ -494,6 +548,7 @@ fn pod_loop_inner(
     reasons: Arc<Mutex<HashMap<String, &'static str>>>,
     pod_id: String,
     repo_path: String,
+    real_repo_path: String,
     task: String,
     context: Option<String>,
 ) -> PodTerminal {
@@ -568,7 +623,7 @@ fn pod_loop_inner(
             let msg = format!(
                 "After {MAX_ROUNDS} rounds the build is still not passing. Last issue:\n\n{fix_notes}"
             );
-            write_failure_record(&repo_path, &pod_id, &task, &fix_notes, &git_diff_head(&repo_path));
+            write_failure_record(&real_repo_path, &pod_id, &task, &fix_notes, &git_diff_head(&repo_path));
             emit_pod(&app, &pod_id, "needs_you", "needs_you", &msg, None, None, None);
             eprintln!("[pod] {pod_id} capped at {MAX_ROUNDS} rounds - escalating");
             return PodTerminal::NeedsYou { reason: msg };
