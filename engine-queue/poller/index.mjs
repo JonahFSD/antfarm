@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 
 const execFileAsync = promisify(execFile);
 
@@ -43,6 +44,25 @@ const REPO_LABELS = {
   "connordore-com": "connordore.com",
 };
 const REPO_ALIASES = { roastlytics: "roast-dash" };
+
+// Nightly read-only audit sweep — the FIND stage of the overnight loop. Once per
+// day around 03:00 local, enqueue one kind="audit" job per repo listed in
+// engine-queue/sweep-repos.json. Audits are read-only (no fix, no push), so this
+// is safe to run unattended.
+const SWEEP_REPOS_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "sweep-repos.json"
+);
+const SWEEP_HOUR = 3; // 03:00 local
+const SWEEP_DEDUPE_HOURS = 20; // skip a repo already enqueued within this window
+const SWEEP_CHECK_INTERVAL_MS = 15 * 60 * 1000; // re-check the clock every 15 min
+
+// Default audit task, kept in sync with the `audit` subcommand
+// (src-tauri/src/main.rs) and dispatch_audit (mcp-server). jobs.task is NOT
+// NULL, so the sweep always inserts a task.
+const DEFAULT_AUDIT_TASK =
+  "run a full read-only foundational audit of this repo and return a ranked findings report.";
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
   console.error("[antfarm-poller] missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in .env");
@@ -140,6 +160,55 @@ async function cleanupMessages() {
   const cutoff = new Date(Date.now() - CHAT_RETENTION_DAYS * 86400 * 1000).toISOString();
   const { error } = await supabase.from("messages").delete().lt("created_at", cutoff);
   if (error) log("message cleanup failed:", error.message);
+}
+
+// Read the sweep list (array of repo names) from engine-queue/sweep-repos.json.
+// A missing file just means no sweep; anything else is logged and treated as empty.
+function loadSweepRepos() {
+  try {
+    const list = JSON.parse(fs.readFileSync(SWEEP_REPOS_PATH, "utf8"));
+    return Array.isArray(list) ? list.filter((r) => typeof r === "string" && r.trim()) : [];
+  } catch (e) {
+    if (e.code !== "ENOENT") log("sweep list read failed:", e.message);
+    return [];
+  }
+}
+
+// Enqueue one read-only audit per swept repo, once per day around 03:00 local.
+// Only acts during the SWEEP_HOUR; the 20h dedupe window means the handful of
+// checks that land inside that hour enqueue at most once, and a restart later
+// the same day won't re-book. Repos audited manually in the last 20h are skipped
+// too. Read-only, so there is no fix/push behavior here.
+async function runNightlySweep() {
+  const now = new Date();
+  if (now.getHours() !== SWEEP_HOUR) return;
+  const repos = loadSweepRepos();
+  if (!repos.length) return;
+  const cutoff = new Date(Date.now() - SWEEP_DEDUPE_HOURS * 3600 * 1000).toISOString();
+  for (const repo of repos) {
+    const { data: recent, error } = await supabase
+      .from("jobs")
+      .select("id")
+      .eq("kind", "audit")
+      .eq("repo", repo)
+      .gte("created_at", cutoff)
+      .limit(1);
+    if (error) {
+      log(`sweep dedupe query failed for ${repo}:`, error.message);
+      continue;
+    }
+    if (recent && recent.length) continue; // already enqueued within the window
+    const { data, error: insErr } = await supabase
+      .from("jobs")
+      .insert({ repo, kind: "audit", task: DEFAULT_AUDIT_TASK, status: "queued" })
+      .select("id")
+      .single();
+    if (insErr) {
+      log(`sweep enqueue failed for ${repo}:`, insErr.message);
+      continue;
+    }
+    log(`nightly sweep: enqueued audit ${data.id} for ${repo}`);
+  }
 }
 
 // Event-driven desktop notification. The poller is the process that knows the
@@ -462,6 +531,16 @@ async function main() {
     publishRepos().catch((e) => log("repo scan error:", e.message || e));
     cleanupMessages().catch((e) => log("message cleanup error:", e.message || e));
   }, REPO_SCAN_INTERVAL_MS);
+
+  // Nightly read-only audit sweep. Check now (so a poller that boots during the
+  // 03:00 hour still runs it) and on its own cadence thereafter — runNightlySweep
+  // only acts during SWEEP_HOUR and dedupes on a 20h window, so frequent checks
+  // are cheap and idempotent.
+  runNightlySweep().catch((e) => log("nightly sweep error:", e.message || e));
+  setInterval(() => {
+    runNightlySweep().catch((e) => log("nightly sweep error:", e.message || e));
+  }, SWEEP_CHECK_INTERVAL_MS);
+  log(`nightly audit sweep armed — enqueues read-only audits at ~${String(SWEEP_HOUR).padStart(2, "0")}:00 local for repos in sweep-repos.json.`);
 
   log(`up to ${MAX_CONCURRENT} job(s) run concurrently — pods build in isolated worktrees (see pod.rs).`);
 
