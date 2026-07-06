@@ -2578,8 +2578,63 @@ fn run_cli(args: &[String], ctx: tauri::Context) {
             println!("spec run complete.");
             std::process::exit(0);
         }
+        "audit" => {
+            // Read-only, repo-aware run of the vault "auditor" agent. The auditor's
+            // profile is "offline-code", so build_deny_list already denies Write,
+            // Edit, MultiEdit, NotebookEdit, and Bash exactly like the planner/reviewer
+            // — no writes, no commits, no running the app. Passing repo_path here adds
+            // the repo via --add-dir (read access to the whole tree) and cwd's into it;
+            // resume_session=false forces a fresh cold read every run. The auditor's
+            // final message (the report) is printed to stdout for the poller to store.
+            let repo_value = match cli_flag_value(args, "--repo") {
+                Some(r) => r,
+                None => {
+                    eprintln!("usage: antfarm audit [\"<task>\"] --repo <name|path>");
+                    std::process::exit(1);
+                }
+            };
+            // Positional task is optional; args[2] is the task unless it's the --repo
+            // flag itself. Default to a full foundational sweep when none is given.
+            let task = match args.get(2) {
+                Some(t) if t != "--repo" => t.clone(),
+                _ => "run a full read-only foundational audit of this repo and return a ranked findings report.".to_string(),
+            };
+            let repo_path = resolve_cli_repo(&repo_value);
+            if !Path::new(&repo_path).is_dir() {
+                eprintln!("repo not found: {repo_path}");
+                std::process::exit(1);
+            }
+
+            let claude_path = dispatch::resolve_claude_path();
+            let children = Arc::new(Mutex::new(HashMap::new()));
+            let reasons = Arc::new(Mutex::new(HashMap::new()));
+
+            match agents::spawn_agent_run(
+                handle,
+                claude_path,
+                children,
+                reasons,
+                "auditor".to_string(),
+                task,
+                None,             // parent_run_id
+                false,            // resume_session — always a fresh cold read
+                Some(repo_path),  // repo_path — read via --add-dir, cwd; never written
+                None,             // builder_write
+                None,             // session_key
+            ) {
+                Ok((_, rx)) => {
+                    let final_text = rx.recv().unwrap_or_default();
+                    println!("{final_text}");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("audit failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: antfarm <forge|spec|delegate> ...");
+            eprintln!("usage: antfarm <forge|spec|delegate|audit> ...");
             std::process::exit(1);
         }
     }
@@ -2589,7 +2644,7 @@ fn main() {
     let ctx = tauri::generate_context!();
     let cli_args: Vec<String> = std::env::args().collect();
     if let Some(sub) = cli_args.get(1) {
-        if matches!(sub.as_str(), "forge" | "spec" | "delegate") {
+        if matches!(sub.as_str(), "forge" | "spec" | "delegate" | "audit") {
             run_cli(&cli_args, ctx);
             return;
         }
