@@ -5,3 +5,4 @@ dist*/
 .env
 *.timestamp-*.mjs
 *.log
+.queue-db-url

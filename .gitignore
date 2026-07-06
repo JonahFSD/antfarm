@@ -15,3 +15,5 @@ evals/failures/
 evals/candidates/
 evals/runs/
 evals/context-proposals/
+
+engine-queue/.queue-db-url
