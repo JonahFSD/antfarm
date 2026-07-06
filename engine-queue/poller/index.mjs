@@ -308,6 +308,10 @@ async function runQueuedJob(job) {
     args = ["spec", job.task, "--repo", job.repo];
   } else if (job.kind === "delegate") {
     args = ["delegate", job.agent, job.task];
+  } else if (job.kind === "audit") {
+    // Read-only, repo-aware auditor run. task is NOT NULL in the jobs table, so
+    // it is always present (the sweep + dispatch_audit default it when omitted).
+    args = ["audit", job.task, "--repo", job.repo];
   } else {
     await setJob(job.id, { status: "error", error: `unknown job kind: ${job.kind}` });
     log(`job ${job.id} -> error (unknown kind ${job.kind})`);
@@ -317,15 +321,21 @@ async function runQueuedJob(job) {
   try {
     const { code, stdout, stderr } = await runAntfarmStreamed(args, job.id);
     if (code === 0) {
-      const { commitHash, reviewerNote, diff } = parseForgeOutput(stdout);
-      await setJob(job.id, {
-        status: "done",
-        result_summary: stdout,
-        commit_hash: commitHash,
-        reviewer_note: reviewerNote,
-        diff,
-        current_phase: "done",
-      });
+      if (job.kind === "audit") {
+        // Audits change nothing — there is no commit or diff to parse. The full
+        // stdout IS the findings report, so store it verbatim as the summary.
+        await setJob(job.id, { status: "done", result_summary: stdout, current_phase: "done" });
+      } else {
+        const { commitHash, reviewerNote, diff } = parseForgeOutput(stdout);
+        await setJob(job.id, {
+          status: "done",
+          result_summary: stdout,
+          commit_hash: commitHash,
+          reviewer_note: reviewerNote,
+          diff,
+          current_phase: "done",
+        });
+      }
       log(`job ${job.id} -> done`);
     } else if (stderr.includes("NEEDS YOU")) {
       await setJob(job.id, { status: "needs_you", result_summary: stderr });
