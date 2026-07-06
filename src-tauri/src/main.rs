@@ -2522,7 +2522,9 @@ fn run_cli(args: &[String], ctx: tauri::Context) {
             let reasons = Arc::new(Mutex::new(HashMap::new()));
             let pod_id = pod::new_pod_id();
 
-            match pod::pod_loop(handle, claude_path, children, reasons, pod_id, repo_path.clone(), task, None) {
+            // Clone pod_id into the loop so it stays available for the NeedsYou
+            // halt marker printed below.
+            match pod::pod_loop(handle, claude_path, children, reasons, pod_id.clone(), repo_path.clone(), task, None) {
                 pod::PodTerminal::ReadyToPush { commit_msg, diff, reviewer_note, branch } => {
                     // The pod already committed inside its isolated worktree and
                     // anchored the commit to `branch`; bring it into the real repo
@@ -2544,6 +2546,10 @@ fn run_cli(args: &[String], ctx: tauri::Context) {
                 }
                 pod::PodTerminal::NeedsYou { reason } => {
                     eprintln!("NEEDS YOU: {reason}");
+                    // Unambiguous final marker: this forge job is genuinely stopping
+                    // for a human. The poller keys off this exact token (not the
+                    // words "NEEDS YOU") to set status=needs_you.
+                    eprintln!("[forge] {pod_id} {}", pod::HALT_NEEDS_YOU_MARKER);
                     std::process::exit(1);
                 }
             }

@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GateResult {
@@ -56,14 +59,71 @@ pub fn run_verification_gate(repo_path: String) -> Result<GateResult, String> {
     let (prog, args, cwd) = detect_build_command(root)?;
     let command_str = format!("{} {}", prog, args.join(" "));
 
-    let output = std::process::Command::new(&prog)
+    // Bounded run: a hung `npm run build` / `cargo check` must not block the pod
+    // thread forever (pod.rs calls this synchronously). Spawn the child, drain its
+    // pipes on threads so a full pipe buffer cannot deadlock the wait, and poll for
+    // exit up to GATE_TIMEOUT. On expiry, kill it and report a normal gate failure
+    // so the existing pod loop retries or gives up instead of stalling forever.
+    const GATE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+    let mut child = std::process::Command::new(&prog)
         .args(&args)
         .current_dir(&cwd)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("failed to run {command_str}: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Drain both pipes concurrently; otherwise a chatty build fills the pipe
+    // buffer, blocks on write, and never exits while we poll for completion.
+    let mut out_pipe = child.stdout.take().expect("stdout piped");
+    let mut err_pipe = child.stderr.take().expect("stderr piped");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + GATE_TIMEOUT;
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait(); // reap the killed child
+                    break None;
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Err(e) => return Err(format!("error waiting on {command_str}: {e}")),
+        }
+    };
+
+    // Reader threads unblock at EOF once the child (exited or killed) closes its pipes.
+    let stdout_bytes = out_reader.join().unwrap_or_default();
+    let stderr_bytes = err_reader.join().unwrap_or_default();
+
+    let status = match exit_status {
+        Some(s) => s,
+        None => {
+            // Timed out: treat as a normal gate failure (pod.rs:697 keys off !passed).
+            return Ok(GateResult {
+                passed: false,
+                command: command_str,
+                output: format!("build gate timed out after {} min", GATE_TIMEOUT.as_secs() / 60),
+            });
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let full = format!("{stdout}{stderr}");
 
     const OUTPUT_CAP: usize = 8000;
@@ -79,7 +139,7 @@ pub fn run_verification_gate(repo_path: String) -> Result<GateResult, String> {
     };
 
     Ok(GateResult {
-        passed: output.status.success(),
+        passed: status.success(),
         command: command_str,
         output: trimmed,
     })

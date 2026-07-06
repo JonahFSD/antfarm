@@ -476,6 +476,14 @@ fn write_run_summary(repo_path: &str, pod_id: &str, task: &str, terminal: &PodTe
 
 // ── Terminal result ───────────────────────────────────────────────────────────
 
+/// Printed to stderr as a final line ONLY when a run genuinely stops and waits
+/// for a human (a single forge job whose pod returns NeedsYou). The poller keys
+/// off this exact token to set status=needs_you, instead of matching the
+/// substring "NEEDS YOU", which also shows up in flagged spec-item checklist
+/// text and would otherwise mislabel a timed-out batch. NOT emitted per spec
+/// item: spec flags a NeedsYou item and continues, so the batch does not halt.
+pub const HALT_NEEDS_YOU_MARKER: &str = "HALTED_NEEDS_YOU";
+
 /// Returned by pod_loop so callers (spec_loop) can act on the outcome.
 pub enum PodTerminal {
     ReadyToPush {
