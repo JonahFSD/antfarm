@@ -55,6 +55,12 @@ const ANTFARM_BIN =
 const AGENTS_DIR = path.join(os.homedir(), "Desktop", "antfarm-memory", "agents");
 const EXEC_OPTS = { maxBuffer: 50 * 1024 * 1024, timeout: 1200000 };
 
+// Default task for an audit when the caller omits one. jobs.task is NOT NULL,
+// so dispatch_audit always inserts a task; kept in sync with the `audit`
+// subcommand default in src-tauri/src/main.rs.
+const DEFAULT_AUDIT_TASK =
+  "run a full read-only foundational audit of this repo and return a ranked findings report.";
+
 if (!fs.existsSync(ANTFARM_BIN)) {
   console.error(
     `[antfarm-engine] warning: binary not found at ${ANTFARM_BIN} (set ANTFARM_BIN to override). Tools will report this error when called.`
@@ -268,6 +274,38 @@ server.tool(
     const { data, error } = await supabase
       .from("jobs")
       .insert({ repo: "-", kind: "delegate", agent, task, status: "queued" })
+      .select("id")
+      .single();
+    if (error) return textResult(`failed to queue job: ${error.message}`);
+    return textResult({ id: data.id, status: "queued" });
+  }
+);
+
+server.tool(
+  "dispatch_audit",
+  "Queue a READ-ONLY repo audit: runs the vault Auditor agent against the repo and " +
+    "returns a ranked, evidence-backed findings report. Returns immediately with a job " +
+    "id — the job runs in the BACKGROUND via the Mac poller, not in this call. Audits " +
+    "change NOTHING (no writes, commits, or pushes), so there is nothing to " +
+    "approve/push; poll the report with get_job (it lands in result_summary).",
+  {
+    repo: z.string().describe("Repo name (resolved under ~/Desktop/<name>) or an absolute/~ path"),
+    task: z
+      .string()
+      .optional()
+      .describe("Optional audit focus; defaults to a full read-only foundational audit"),
+  },
+  async ({ repo, task }) => {
+    const notReady = requireSupabase();
+    if (notReady) return notReady;
+    const { data, error } = await supabase
+      .from("jobs")
+      .insert({
+        repo,
+        kind: "audit",
+        task: task && task.trim() ? task : DEFAULT_AUDIT_TASK,
+        status: "queued",
+      })
       .select("id")
       .single();
     if (error) return textResult(`failed to queue job: ${error.message}`);
