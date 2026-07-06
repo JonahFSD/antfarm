@@ -73,7 +73,21 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
   auth: { persistSession: false },
 });
 
+// Short, bounded helper calls (git push, chat delegate) keep this 20-min timeout.
 const EXEC_OPTS = { maxBuffer: 50 * 1024 * 1024, timeout: 1200000 };
+
+// Long-running spec/forge/audit dispatches must NOT inherit that 20-min timeout.
+// A multi-item spec batch (decompose plus 7-12 min per item) blows past 20 min,
+// and the old shared timeout SIGTERM-killed the whole run mid-item-1 every night.
+// These are backstops that should only fire on a genuinely hung process, never on
+// a legitimately long batch. Kills deliver SIGTERM, which the close handler turns
+// into a "timeout" outcome (not "error") so already-committed items are preserved.
+const DISPATCH_TIMEOUT_MS = {
+  spec: 6 * 60 * 60 * 1000,  // 6h  - multi-item batches
+  forge: 2 * 60 * 60 * 1000, // 2h  - single pod loop, up to MAX_ROUNDS
+  audit: 90 * 60 * 1000,     // 90m - read-only, single agent, five passes
+};
+const DEFAULT_DISPATCH_TIMEOUT_MS = 3 * 60 * 60 * 1000; // 3h backstop
 
 function log(...parts) {
   console.error(`[${new Date().toISOString()}]`, ...parts);
@@ -233,6 +247,7 @@ const NOTIFY_LABELS = {
   error: "failed",
   needs_you: "needs your input",
   pushed: "pushed live",
+  timeout: "timed out",
 };
 
 async function setJob(id, fields) {
@@ -388,10 +403,21 @@ async function runQueuedJob(job) {
   }
 
   try {
-    const { code, stdout, stderr } = await runAntfarmStreamed(args, job.id);
-    if (code === 0) {
+    const { code, signal, stdout, stderr } = await runAntfarmStreamed(args, job.id, job.kind);
+    if (signal) {
+      // Killed by the dispatch backstop (a genuinely hung run), NOT a normal
+      // failure. Record it as "timeout" and keep stdout so any items already
+      // committed to branches this run stay visible; git keeps the commits.
+      await setJob(job.id, {
+        status: "timeout",
+        result_summary: stdout,
+        error: `dispatch killed by ${signal} after the ${job.kind} backstop`,
+        current_phase: "timeout",
+      });
+      log(`job ${job.id} -> timeout (killed by ${signal})`);
+    } else if (code === 0) {
       if (job.kind === "audit") {
-        // Audits change nothing — there is no commit or diff to parse. The full
+        // Audits change nothing, so there is no commit or diff to parse. The full
         // stdout IS the findings report, so store it verbatim as the summary.
         await setJob(job.id, { status: "done", result_summary: stdout, current_phase: "done" });
       } else {
@@ -406,7 +432,11 @@ async function runQueuedJob(job) {
         });
       }
       log(`job ${job.id} -> done`);
-    } else if (stderr.includes("NEEDS YOU")) {
+    } else if (stderr.includes("HALTED_NEEDS_YOU")) {
+      // Exact final marker printed by the CLI only when a run genuinely stops for
+      // a human (see main.rs). Keying off this instead of the substring "NEEDS
+      // YOU" stops a batch that merely CONTAINS a flagged migration item from
+      // being mislabeled needs_you.
       await setJob(job.id, { status: "needs_you", result_summary: stderr });
       log(`job ${job.id} -> needs_you`);
     } else {
@@ -459,9 +489,12 @@ async function fillJobSlots() {
 // Spawns the antfarm binary and streams stderr line-by-line, watching for
 // "[STEP]\t<phase>\t<text>" lines emitted by pod.rs/spec.rs so the console's
 // current_phase/steps columns update live while the job runs.
-function runAntfarmStreamed(args, jobId) {
+function runAntfarmStreamed(args, jobId, kind) {
   return new Promise((resolve, reject) => {
-    const child = spawn(ANTFARM_BIN, args, EXEC_OPTS);
+    // Generous per-kind backstop instead of the 20-min EXEC_OPTS timeout. spawn
+    // kills with SIGTERM on expiry, which surfaces as `signal` in the close event.
+    const timeout = DISPATCH_TIMEOUT_MS[kind] || DEFAULT_DISPATCH_TIMEOUT_MS;
+    const child = spawn(ANTFARM_BIN, args, { timeout, killSignal: "SIGTERM" });
 
     let stdout = "";
     let stderr = "";
@@ -494,7 +527,10 @@ function runAntfarmStreamed(args, jobId) {
     });
 
     child.on("error", (err) => reject(err));
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    // signal is set when the process was killed - here, only by the backstop
+    // timeout above (SIGTERM). runQueuedJob keys off it to mark the job "timeout"
+    // rather than "error", so items already committed to branches are preserved.
+    child.on("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
   });
 }
 
