@@ -142,10 +142,50 @@ async function cleanupMessages() {
   if (error) log("message cleanup failed:", error.message);
 }
 
+// Event-driven desktop notification. The poller is the process that knows the
+// exact instant a job reaches a terminal state, so the ping fires from here —
+// no polling timer, no wasted Claude sessions. macOS `osascript` is built in.
+async function notify(subtitle, message) {
+  try {
+    const safeSub = String(subtitle).replace(/["\\]/g, " ").slice(0, 80);
+    const safeMsg = String(message).replace(/["\\]/g, " ").slice(0, 180);
+    await execFileAsync("osascript", [
+      "-e",
+      `display notification "${safeMsg}" with title "Antfarm" subtitle "${safeSub}" sound name "Glass"`,
+    ]);
+  } catch (e) {
+    log("notify failed:", e.message);
+  }
+}
+
+// Terminal statuses worth a desktop ping, with the human-readable label.
+const NOTIFY_LABELS = {
+  done: "ready to review",
+  error: "failed",
+  needs_you: "needs your input",
+  pushed: "pushed live",
+};
+
 async function setJob(id, fields) {
   const { error } = await supabase.from("jobs").update(fields).eq("id", id);
   if (error) {
     log(`failed to update job ${id}:`, error.message);
+    return;
+  }
+  const label = fields.status && NOTIFY_LABELS[fields.status];
+  if (!label) return;
+  try {
+    const { data } = await supabase
+      .from("jobs")
+      .select("repo,task,kind")
+      .eq("id", id)
+      .single();
+    // Only ping for code jobs — chat replies from the phone shouldn't buzz the desk.
+    if (!data || data.kind === "chat") return;
+    const repo = data.repo && data.repo !== "-" ? data.repo : data.kind || "job";
+    await notify(`${repo}: ${label}`, data.task || "");
+  } catch (e) {
+    log("notify lookup failed:", e.message);
   }
 }
 
