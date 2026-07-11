@@ -11,11 +11,15 @@ export interface StreamEntry {
   time: string;
   parentId?: string;
   userMsg?: string;
+  userImages?: string[];
   inputTokens?: number;
   outputTokens?: number;
   usagePct?: number;
   activity?: string;
   outputs?: string[];
+  repoPath?: string;
+  podId?: string;
+  builderWrite?: boolean;
 }
 
 export interface Msg {

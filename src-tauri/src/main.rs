@@ -4,6 +4,8 @@ mod agents;
 mod chat;
 mod daily;
 mod dispatch;
+mod forge;
+mod pod;
 mod harness;
 mod memory;
 mod mobile;
@@ -11,6 +13,7 @@ mod morning;
 mod pdf;
 mod planning;
 mod pty;
+mod spec;
 
 use chrono::{Datelike, Local, Timelike, Weekday};
 use serde::{Deserialize, Serialize};
@@ -428,6 +431,15 @@ struct Settings {
     sound_code_enabled: bool,
     #[serde(default = "default_true")]
     sound_cowork_enabled: bool,
+    // Feature flags — all default OFF; backward-compat via serde(default)
+    #[serde(default)]
+    feature_morning: bool,
+    #[serde(default)]
+    feature_tonight: bool,
+    #[serde(default)]
+    feature_voice: bool,
+    #[serde(default)]
+    feature_builder_write: bool,
 }
 
 impl Default for Settings {
@@ -438,6 +450,10 @@ impl Default for Settings {
             sound_enabled: true,
             sound_code_enabled: true,
             sound_cowork_enabled: true,
+            feature_morning: false,
+            feature_tonight: false,
+            feature_voice: false,
+            feature_builder_write: false,
         }
     }
 }
@@ -460,6 +476,43 @@ fn save_settings(settings: Settings) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     fs::write(settings_path(), json).map_err(|e| e.to_string())
+}
+
+// ── Builder commit/push ───────────────────────────────────────────────────────
+
+#[tauri::command]
+fn builder_commit_push(repo_path: String, commit_message: String, branch: String) -> Result<String, String> {
+    let path = std::path::Path::new(&repo_path);
+    if !path.is_dir() {
+        return Err(format!("not a directory: {repo_path}"));
+    }
+    if !path.join(".git").exists() {
+        return Err("not a git repository".into());
+    }
+    // The pod already committed inside its isolated worktree and anchored the
+    // commit to `branch`; land it here with a fast-forward-only merge (refuses
+    // instead of forcing if repo_path moved since the worktree was created),
+    // then push.
+    pod::merge_pod_branch(&repo_path, &branch)?;
+    let push = std::process::Command::new("git")
+        .args(["-C", &repo_path, "push"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !push.status.success() {
+        return Err(format!("git push failed: {}", String::from_utf8_lossy(&push.stderr)));
+    }
+    let first_line = commit_message.lines().next().unwrap_or("").to_string();
+    Ok(format!("Committed and pushed: {first_line}"))
+}
+
+#[tauri::command]
+fn get_builder_last_repo_path() -> Option<String> {
+    let vault = crate::agents::vault_root();
+    let path = vault.join("agents").join("builder").join("last_repo_path.txt");
+    std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 // ── Usage rollup ──────────────────────────────────────────────────────────────
@@ -2360,7 +2413,249 @@ fn open_devtools(window: tauri::WebviewWindow) {
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+// ── Headless CLI ──────────────────────────────────────────────────────────────
+
+/// Build a real AppHandle without ever spinning the GUI run loop. The pod/spec/
+/// agent cores only use AppHandle to emit fire-and-forget progress events, so a
+/// handle with zero listeners (no windows, .run() never called) works fine.
+fn cli_app_handle(ctx: tauri::Context) -> tauri::AppHandle {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .build(ctx)
+        .expect("failed to build headless antfarm app");
+    app.handle().clone()
+}
+
+/// Resolve a `--repo` CLI value to an absolute path. Absolute (`/...`) or
+/// home-relative (`~/...`) values are used as-is; a bare name resolves under
+/// `~/Desktop/<name>`.
+fn resolve_cli_repo(value: &str) -> String {
+    let raw = if value.starts_with('/') || value.starts_with('~') {
+        value.to_string()
+    } else {
+        format!("~/Desktop/{value}")
+    };
+    agents::expand_tilde(&raw)
+}
+
+/// Pull the value following a `--flag` out of an args slice, e.g. `--repo foo`.
+fn cli_flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn run_cli(args: &[String], ctx: tauri::Context) {
+    let handle = cli_app_handle(ctx);
+    let cmd = args.get(1).map(String::as_str).unwrap_or("");
+
+    match cmd {
+        "delegate" => {
+            let agent_id = match args.get(2) {
+                Some(a) => a.clone(),
+                None => {
+                    eprintln!("usage: antfarm delegate <agent> \"<task>\"");
+                    std::process::exit(1);
+                }
+            };
+            if agent_id == "builder" {
+                eprintln!("builder cannot be delegated to directly — use `antfarm forge` instead.");
+                std::process::exit(1);
+            }
+            let task = match args.get(3) {
+                Some(t) => t.clone(),
+                None => {
+                    eprintln!("usage: antfarm delegate <agent> \"<task>\"");
+                    std::process::exit(1);
+                }
+            };
+
+            let claude_path = dispatch::resolve_claude_path();
+            let children = Arc::new(Mutex::new(HashMap::new()));
+            let reasons = Arc::new(Mutex::new(HashMap::new()));
+
+            match agents::spawn_agent_run(
+                handle,
+                claude_path,
+                children,
+                reasons,
+                agent_id,
+                task,
+                None,
+                false,
+                None,
+                None,
+                None,
+            ) {
+                Ok((_, rx)) => {
+                    let final_text = rx.recv().unwrap_or_default();
+                    println!("{final_text}");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("delegate failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "forge" => {
+            let task = match args.get(2) {
+                Some(t) => t.clone(),
+                None => {
+                    eprintln!("usage: antfarm forge \"<task>\" --repo <name|path>");
+                    std::process::exit(1);
+                }
+            };
+            let repo_value = match cli_flag_value(args, "--repo") {
+                Some(r) => r,
+                None => {
+                    eprintln!("usage: antfarm forge \"<task>\" --repo <name|path>");
+                    std::process::exit(1);
+                }
+            };
+            let repo_path = resolve_cli_repo(&repo_value);
+            if !Path::new(&repo_path).is_dir() {
+                eprintln!("repo not found: {repo_path}");
+                std::process::exit(1);
+            }
+
+            let claude_path = dispatch::resolve_claude_path();
+            let children = Arc::new(Mutex::new(HashMap::new()));
+            let reasons = Arc::new(Mutex::new(HashMap::new()));
+            let pod_id = pod::new_pod_id();
+
+            // Clone pod_id into the loop so it stays available for the NeedsYou
+            // halt marker printed below.
+            match pod::pod_loop(handle, claude_path, children, reasons, pod_id.clone(), repo_path.clone(), task, None) {
+                pod::PodTerminal::ReadyToPush { commit_msg, diff, reviewer_note, branch } => {
+                    // The pod already committed inside its isolated worktree and
+                    // anchored the commit to `branch`; bring it into the real repo
+                    // with a fast-forward-only merge (refuses instead of forcing
+                    // if repo_path moved since the worktree was created).
+                    match pod::merge_pod_branch(&repo_path, &branch) {
+                        Ok(hash) => {
+                            println!("Committed locally: {hash}\n");
+                            println!("Commit message: {commit_msg}\n");
+                            println!("Reviewer note:\n{reviewer_note}\n");
+                            println!("Diff:\n{diff}");
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            eprintln!("commit ready but could not land in {repo_path}: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                pod::PodTerminal::NeedsYou { reason } => {
+                    eprintln!("NEEDS YOU: {reason}");
+                    // Unambiguous final marker: this forge job is genuinely stopping
+                    // for a human. The poller keys off this exact token (not the
+                    // words "NEEDS YOU") to set status=needs_you.
+                    eprintln!("[forge] {pod_id} {}", pod::HALT_NEEDS_YOU_MARKER);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "spec" => {
+            let scope = match args.get(2) {
+                Some(s) => s.clone(),
+                None => {
+                    eprintln!("usage: antfarm spec \"<scope>\" --repo <name|path>");
+                    std::process::exit(1);
+                }
+            };
+            let repo_value = match cli_flag_value(args, "--repo") {
+                Some(r) => r,
+                None => {
+                    eprintln!("usage: antfarm spec \"<scope>\" --repo <name|path>");
+                    std::process::exit(1);
+                }
+            };
+            let repo_path = resolve_cli_repo(&repo_value);
+            if !Path::new(&repo_path).is_dir() {
+                eprintln!("repo not found: {repo_path}");
+                std::process::exit(1);
+            }
+
+            let claude_path = dispatch::resolve_claude_path();
+            let children = Arc::new(Mutex::new(HashMap::new()));
+            let reasons = Arc::new(Mutex::new(HashMap::new()));
+            let spec_id = spec::new_spec_id();
+
+            spec::spec_loop(handle, claude_path, children, reasons, spec_id, repo_path, scope);
+            println!("spec run complete.");
+            std::process::exit(0);
+        }
+        "audit" => {
+            // Read-only, repo-aware run of the vault "auditor" agent. The auditor's
+            // profile is "offline-code", so build_deny_list already denies Write,
+            // Edit, MultiEdit, NotebookEdit, and Bash exactly like the planner/reviewer
+            // — no writes, no commits, no running the app. Passing repo_path here adds
+            // the repo via --add-dir (read access to the whole tree) and cwd's into it;
+            // resume_session=false forces a fresh cold read every run. The auditor's
+            // final message (the report) is printed to stdout for the poller to store.
+            let repo_value = match cli_flag_value(args, "--repo") {
+                Some(r) => r,
+                None => {
+                    eprintln!("usage: antfarm audit [\"<task>\"] --repo <name|path>");
+                    std::process::exit(1);
+                }
+            };
+            // Positional task is optional; args[2] is the task unless it's the --repo
+            // flag itself. Default to a full foundational sweep when none is given.
+            let task = match args.get(2) {
+                Some(t) if t != "--repo" => t.clone(),
+                _ => "run a full read-only foundational audit of this repo and return a ranked findings report.".to_string(),
+            };
+            let repo_path = resolve_cli_repo(&repo_value);
+            if !Path::new(&repo_path).is_dir() {
+                eprintln!("repo not found: {repo_path}");
+                std::process::exit(1);
+            }
+
+            let claude_path = dispatch::resolve_claude_path();
+            let children = Arc::new(Mutex::new(HashMap::new()));
+            let reasons = Arc::new(Mutex::new(HashMap::new()));
+
+            match agents::spawn_agent_run(
+                handle,
+                claude_path,
+                children,
+                reasons,
+                "auditor".to_string(),
+                task,
+                None,             // parent_run_id
+                false,            // resume_session — always a fresh cold read
+                Some(repo_path),  // repo_path — read via --add-dir, cwd; never written
+                None,             // builder_write
+                None,             // session_key
+            ) {
+                Ok((_, rx)) => {
+                    let final_text = rx.recv().unwrap_or_default();
+                    println!("{final_text}");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("audit failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: antfarm <forge|spec|delegate|audit> ...");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
+    let ctx = tauri::generate_context!();
+    let cli_args: Vec<String> = std::env::args().collect();
+    if let Some(sub) = cli_args.get(1) {
+        if matches!(sub.as_str(), "forge" | "spec" | "delegate" | "audit") {
+            run_cli(&cli_args, ctx);
+            return;
+        }
+    }
+
     let events_inner = Arc::new(Mutex::new(EventsStateInner {
         sessions: HashMap::new(),
     }));
@@ -2377,6 +2672,7 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(events_state)
         .manage(dispatch_state)
         .manage(agent_run_state)
@@ -2411,6 +2707,8 @@ fn main() {
             get_file_content,
             get_settings,
             save_settings,
+            builder_commit_push,
+            get_builder_last_repo_path,
             usage_rollup,
             list_sessions,
             active_session_count,
@@ -2481,17 +2779,26 @@ fn main() {
             agents::get_agent,
             agents::run_agent,
             agents::stop_agent,
+            agents::get_active_run_ids,
             agents::open_path,
             agents::open_agent_log,
             agents::reset_agent_session,
+            agents::get_run_trace,
             agents::drain_scheduled_runs,
-            agents::scaffold_networked_settings,
+            agents::save_upload,
+            agents::save_upload_from_path,
+            agents::read_file_as_data_url,
+            forge::run_verification_gate,
+            pod::run_pod,
+            spec::commit_local,
+            spec::run_spec,
+            spec::git_push,
             daily::get_plan_state,
             daily::get_daily_context,
             daily::write_daily_recap,
             daily::write_plan,
             pdf::render_report_pdf,
         ])
-        .run(tauri::generate_context!())
+        .run(ctx)
         .expect("error while running tauri application");
 }

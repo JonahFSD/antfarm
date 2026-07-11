@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   AtSign, Bot, Calendar, Check, ChevronDown, ChevronRight,
-  Clock, FileText, FolderOpen, GitMerge, Loader, Mic, Moon, Play, Send, Square, X, Zap,
+  Clock, FileText, FolderOpen, GitMerge, Loader, Mic, Moon, Paperclip, Play, Send, Square, X, Zap,
 } from "lucide-react";
 import {
   type StreamEntry,
@@ -17,6 +18,25 @@ import {
   setChattersOpen,
   setDismissedBuilders,
 } from "../lib/chatStore";
+import { Settings as SettingsType } from "../types";
+import {
+  type PodRoleKey,
+  type PodRoleState,
+  type PodTerminal,
+  POD_STEP_ROLE,
+  emptyPodRoles,
+  PodRoleTabs,
+  PodDoneCard,
+  PodNeedsYouCard,
+} from "../components/ForgePodPanel";
+import {
+  type ActivePodEntry,
+  subscribe as subscribeForge,
+  getSnapshot as getForgeSnapshot,
+  registerActivePod,
+  markActivePodPushed,
+  markPushed,
+} from "../lib/forgeThreadStore";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -60,17 +80,63 @@ interface PlanState {
 
 type Filter = "needs-you" | "all";
 
+interface TraceEntry {
+  ts: string;
+  elapsed_ms: number;
+  kind: "init" | "tool_use" | "text" | "result" | "terminal" | "stderr";
+  tool_name: string | null;
+  input_summary: string;
+  result_status?: string | null;
+  // terminal-only fields
+  reason?: string;
+  last_event_elapsed_ms?: number;
+  silence_secs?: number;
+  total_events?: number;
+}
+
 // A parsed delegation task from Jack's ```delegate block
 interface DelegationTask {
   agentId: string;
   task: string;
-  after?: string; // agentId this task must wait for before firing
+  after?: string;   // agentId this task must wait for before firing
+  repoName?: string; // forge only: raw repo name/path to resolve at fanout time
 }
 
+function newTurnId(): string {
+  return `turn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+// Resolve the pod state for a delegated run: prefer the live activePods entry
+// (covers running + just-finalized pods); fall back to the persisted turn once
+// a later pod for the same repo has evicted it from activePods. The (podId, repoPath)
+// pair comes from the delegated child's StreamEntry — durable in chatStore across
+// /chat unmount/remount, unlike local component state.
+function resolveActivePod(
+  forgeSnapshot: ReturnType<typeof getForgeSnapshot>,
+  podId: string,
+  repoPath: string,
+): ActivePodEntry | null {
+  const active = forgeSnapshot.activePods[podId];
+  if (active) return active;
+  const turn = (forgeSnapshot.threads[repoPath] ?? []).find((t) => t.podId === podId);
+  if (!turn) return null;
+  return {
+    turnId: turn.id,
+    repoPath,
+    userMessage: turn.userMessage,
+    roles: turn.roleEntries,
+    podStep: "",
+    running: false,
+    terminal: turn.terminal,
+    pushed: turn.pushed,
+    hasCumulativeDiff: false,
+    userImages: turn.userImages,
+  };
+}
 
 // ── Parse helpers ─────────────────────────────────────────────────────────────
 
-const KNOWN_AGENT_IDS = new Set(["scout", "scribe", "clerk", "builder"]);
+const KNOWN_AGENT_IDS = new Set(["scout", "scribe", "clerk", "builder", "planner", "reviewer", "forge", "pulitzer"]);
 
 /** Extract ```delegate\n...\n``` block from agent text. Returns null if absent. */
 function parseDelegations(text: string): DelegationTask[] | null {
@@ -97,9 +163,20 @@ function parseDelegations(text: string): DelegationTask[] | null {
         if (KNOWN_AGENT_IDS.has(dep)) after = dep;
       }
 
-      return { agentId, task: rawTask, after } as DelegationTask;
+      // For forge tasks: extract trailing "repo: <name>" from the task string.
+      let repoName: string | undefined;
+      if (agentId === "forge") {
+        const repoIdx = rawTask.toLowerCase().lastIndexOf(" repo:");
+        if (repoIdx !== -1) {
+          repoName = rawTask.slice(repoIdx + " repo:".length).trim();
+          rawTask  = rawTask.slice(0, repoIdx).trim();
+        }
+      }
+
+      return { agentId, task: rawTask, after, repoName } as DelegationTask;
     })
     .filter(Boolean) as DelegationTask[];
+  console.log("[forge-delegate] parseDelegations result:", tasks);
   return tasks.length > 0 ? tasks : null;
 }
 
@@ -150,6 +227,7 @@ function DelegationCard({
   fanned: boolean;
 }) {
   function agentName(id: string) {
+    if (id === "forge") return "Forge";
     return agents.find((a) => a.id === id)?.name ?? id;
   }
   return (
@@ -168,6 +246,9 @@ function DelegationCard({
             </span>
             <span className="text-zinc-400 leading-relaxed">
               {t.task}
+              {t.repoName && (
+                <span className="ml-1.5 text-zinc-600 font-mono">· {t.repoName}</span>
+              )}
               {t.after && (
                 <span className="ml-1.5 text-zinc-600">· after {agentName(t.after)}</span>
               )}
@@ -228,27 +309,96 @@ function NeedsYouAction({
 
 // ── Builder done card ─────────────────────────────────────────────────────────
 
-function BuilderDoneCard({ agentId, onDismiss }: { agentId: string; onDismiss: () => void }) {
+function BuilderDoneCard({ entry, onDismiss }: { entry: StreamEntry; onDismiss: () => void }) {
+  const [pushing, setPushing]   = useState(false);
+  const [pushed, setPushed]     = useState(false);
+  const [pushError, setPushError] = useState<string | null>(null);
+
+  const commitMatch = entry.builderWrite ? entry.text.match(/---COMMIT:\s*([\s\S]+?)---/) : null;
+  const commitMsg   = commitMatch ? commitMatch[1].trim() : null;
+  // repoPath is not required for detection — the COMMIT marker alone is sufficient evidence.
+  // On warm resume the frontend entry may have repoPath=undefined even though the backend
+  // ran correctly; we resolve it lazily from the persisted last_repo_path.txt at commit time.
+  const isWriteMode = !!(entry.builderWrite && commitMsg);
+
+  async function handleApprovePush() {
+    if (!commitMsg) return;
+    let repoPath = entry.repoPath;
+    if (!repoPath) {
+      try { repoPath = (await invoke<string | null>("get_builder_last_repo_path")) ?? undefined; } catch { /* ignore */ }
+    }
+    if (!repoPath) {
+      setPushError("Repo path not found — re-select the repo in the picker.");
+      return;
+    }
+    setPushing(true);
+    setPushError(null);
+    try {
+      await invoke<string>("builder_commit_push", { repoPath, commitMessage: commitMsg });
+      setPushed(true);
+    } catch (e) {
+      setPushError(String(e));
+    } finally {
+      setPushing(false);
+    }
+  }
+
+  if (isWriteMode) {
+    return (
+      <div className="mt-3 border border-emerald-700/40 rounded-lg bg-emerald-950/20 px-3 py-2.5">
+        <div className="flex items-center gap-2 mb-2">
+          <GitMerge size={11} className="text-emerald-400" />
+          <span className="text-xs font-medium text-zinc-300">Build green — ready to push</span>
+        </div>
+        <p className="text-[10px] text-zinc-400 font-mono mb-2.5 bg-zinc-900/60 rounded px-2 py-1.5 break-all">
+          {commitMsg}
+        </p>
+        {pushError && (
+          <p className="text-[10px] text-red-400 mb-2 break-all">{pushError}</p>
+        )}
+        <div className="flex gap-2 flex-wrap">
+          {pushed ? (
+            <span className="flex items-center gap-1 text-xs text-emerald-400">
+              <Check size={11} /> Committed and pushed
+            </span>
+          ) : (
+            <button
+              onClick={handleApprovePush}
+              disabled={pushing}
+              className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-emerald-700/60 hover:bg-emerald-700 disabled:opacity-50 text-emerald-100 border border-emerald-600/50 transition-colors"
+            >
+              <GitMerge size={11} />
+              {pushing ? "Pushing…" : "Approve & push"}
+            </button>
+          )}
+          <button
+            onClick={() => invoke("open_agent_log", { agentId: entry.agentId }).catch(() => {})}
+            className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-zinc-700/60 text-zinc-300 hover:bg-zinc-700 border border-zinc-600/50 transition-colors"
+          >
+            <FileText size={11} />
+            View log
+          </button>
+          <button onClick={onDismiss} className="ml-auto text-xs text-zinc-600 hover:text-zinc-400 transition-colors">
+            Dismiss
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="mt-3 border border-zinc-700/50 rounded-lg bg-zinc-800/30 px-3 py-2.5">
       <div className="flex items-center gap-2 mb-2">
-        <GitMerge size={11} className="text-emerald-400" />
+        <FileText size={11} className="text-zinc-500" />
         <span className="text-xs font-medium text-zinc-300">Builder finished</span>
       </div>
       <div className="flex gap-2">
         <button
-          onClick={() => invoke("open_agent_log", { agentId }).catch((err) => console.error("open_agent_log failed", err))}
+          onClick={() => invoke("open_agent_log", { agentId: entry.agentId }).catch((err) => console.error("open_agent_log failed", err))}
           className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-zinc-700/60 text-zinc-300 hover:bg-zinc-700 border border-zinc-600/50 transition-colors"
         >
           <FileText size={11} />
           View log
-        </button>
-        <button
-          title="Worktree merge coming in Phase 4"
-          className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg text-zinc-600 border border-zinc-700/30 cursor-not-allowed"
-        >
-          <GitMerge size={11} />
-          Merge
         </button>
         <button
           onClick={onDismiss}
@@ -257,6 +407,91 @@ function BuilderDoneCard({ agentId, onDismiss }: { agentId: string; onDismiss: (
           Dismiss
         </button>
       </div>
+    </div>
+  );
+}
+
+// ── Trace panel ───────────────────────────────────────────────────────────────
+
+function TracePanel({ entries, runId }: { entries: TraceEntry[]; runId: string }) {
+  const terminalEntry = entries.find(e => e.kind === "terminal");
+  const lastEventMs   = terminalEntry?.last_event_elapsed_ms ?? null;
+  const nonTerminal   = entries.filter(e => e.kind !== "terminal");
+
+  // Find the index of the last event that matches last_event_elapsed_ms (last occurrence).
+  const lastEventIdx = lastEventMs !== null
+    ? nonTerminal.reduce((acc, e, i) => e.elapsed_ms === lastEventMs ? i : acc, -1)
+    : -1;
+
+  function fmtMs(ms: number): string {
+    const s = ms / 1000;
+    if (s < 60) return `+${s.toFixed(1)}s`;
+    const m = Math.floor(s / 60);
+    const rem = (s % 60).toFixed(1);
+    return `+${m}m ${rem}s`;
+  }
+
+  const kindColor: Record<string, string> = {
+    init:     "text-zinc-500",
+    tool_use: "text-blue-400/80",
+    text:     "text-zinc-400",
+    result:   "text-emerald-400/80",
+    stderr:   "text-rose-400/70",
+  };
+
+  return (
+    <div className="mt-2.5 rounded-lg border border-zinc-800/60 bg-zinc-950 p-2.5 font-mono">
+      <div className="text-[9px] text-zinc-600 uppercase tracking-wide mb-1.5 font-sans">
+        Step trace · {runId.slice(-10)}
+      </div>
+      {nonTerminal.length === 0 ? (
+        <div className="text-[10px] text-zinc-600">No events recorded yet.</div>
+      ) : (
+        <div className="space-y-px">
+          {nonTerminal.map((e, i) => {
+            const isLast = i === lastEventIdx;
+            return (
+              <div key={i} className="flex gap-2 items-baseline text-[10px]">
+                <span className="shrink-0 w-[50px] text-right tabular-nums text-zinc-600">
+                  {fmtMs(e.elapsed_ms)}
+                </span>
+                <span className={`shrink-0 w-[70px] truncate ${kindColor[e.kind] ?? "text-zinc-500"}`}>
+                  {e.kind === "tool_use" ? (e.tool_name ?? "tool_use") : e.kind}
+                </span>
+                <span className={`flex-1 truncate ${isLast ? "text-zinc-200" : "text-zinc-500"}`}>
+                  {e.input_summary}
+                </span>
+                {isLast && terminalEntry?.reason === "timeout" && (
+                  <span className="shrink-0 text-amber-500/80 text-[9px] pl-1">
+                    ← last · {terminalEntry.silence_secs?.toFixed(1)}s silence
+                  </span>
+                )}
+                {isLast && terminalEntry?.reason === "stopped" && (
+                  <span className="shrink-0 text-zinc-500 text-[9px] pl-1">← stopped here</span>
+                )}
+              </div>
+            );
+          })}
+          {terminalEntry && (
+            <div className="flex gap-2 items-baseline text-[10px] pt-1.5 mt-1 border-t border-zinc-800/50">
+              <span className="shrink-0 w-[50px]" />
+              <span className={`shrink-0 w-[70px] ${
+                terminalEntry.reason === "timeout" ? "text-amber-400/80" :
+                terminalEntry.reason === "stopped" ? "text-zinc-500" :
+                terminalEntry.reason === "error"   ? "text-red-400/80" :
+                "text-emerald-400/70"
+              }`}>
+                {terminalEntry.reason}
+              </span>
+              <span className="text-zinc-600 truncate">
+                {terminalEntry.reason === "timeout"
+                  ? `${terminalEntry.silence_secs?.toFixed(1)}s silence · ${terminalEntry.total_events} steps total`
+                  : `${terminalEntry.total_events} steps total`}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -283,6 +518,27 @@ function StreamBubble({
   onReject: () => void;
   onDismissBuilder: () => void;
 }) {
+  const [traceOpen,    setTraceOpen]    = useState(false);
+  const [traceLoading, setTraceLoading] = useState(false);
+  const [traceEntries, setTraceEntries] = useState<TraceEntry[] | null>(null);
+
+  async function toggleTrace() {
+    if (traceOpen) { setTraceOpen(false); return; }
+    setTraceOpen(true);
+    // Always re-fetch for live runs; fetch once for completed runs.
+    if (traceEntries === null || isLive) {
+      setTraceLoading(true);
+      try {
+        const entries = await invoke<TraceEntry[]>("get_run_trace", { runId: entry.runId });
+        setTraceEntries(entries);
+      } catch {
+        setTraceEntries([]);
+      } finally {
+        setTraceLoading(false);
+      }
+    }
+  }
+
   const isLive    = entry.status === "thinking" || entry.status === "streaming";
   const isError   = entry.status === "error";
   const isDone    = entry.status === "done";
@@ -453,7 +709,23 @@ function StreamBubble({
 
       {/* Builder done card */}
       {isBuilder && isDone && !isError && (
-        <BuilderDoneCard agentId={entry.agentId} onDismiss={onDismissBuilder} />
+        <BuilderDoneCard entry={entry} onDismiss={onDismissBuilder} />
+      )}
+
+      {/* Trace view — available on any run once a runId is assigned */}
+      {entry.runId && (
+        <div className="mt-2.5">
+          <button
+            onClick={toggleTrace}
+            className="flex items-center gap-1 text-[10px] text-zinc-700 hover:text-zinc-500 transition-colors"
+          >
+            <Clock size={9} />
+            {traceLoading ? "loading…" : traceOpen ? "hide trace" : isTimeout ? "view trace ←" : "trace"}
+          </button>
+          {traceOpen && !traceLoading && traceEntries !== null && (
+            <TracePanel entries={traceEntries} runId={entry.runId} />
+          )}
+        </div>
       )}
     </div>
   );
@@ -590,6 +862,65 @@ function TabbedDelegation({
             />
           )}
         </div>
+      )}
+    </div>
+  );
+}
+
+// ── InlineForgePod ────────────────────────────────────────────────────────────
+
+function InlineForgePod({
+  pod,
+  onPush,
+}: {
+  pod: { podId: string; repoPath: string; roles: Record<PodRoleKey, PodRoleState>; podStep: string; running: boolean; terminal: PodTerminal | null; pushed: boolean };
+  onPush: () => void;
+}) {
+  const [activeRole, setActiveRole] = useState<PodRoleKey>("planner");
+  const textRef = useRef<HTMLPreElement>(null);
+  const repoBase = pod.repoPath.split("/").pop() ?? pod.repoPath;
+
+  // Auto-advance tab to the active step's role.
+  useEffect(() => {
+    const stepRole = POD_STEP_ROLE[pod.podStep] as PodRoleKey | undefined;
+    if (stepRole) setActiveRole(stepRole);
+  }, [pod.podStep]);
+
+  // Auto-scroll text area.
+  useEffect(() => {
+    if (textRef.current) textRef.current.scrollTop = textRef.current.scrollHeight;
+  }, [pod.roles[activeRole].text]);
+
+  return (
+    <div className="ml-5 border-l-2 border-blue-800/40 pl-3 space-y-2">
+      <div className="flex items-center gap-1.5 text-[11px] text-zinc-500">
+        <Bot size={11} className="shrink-0" />
+        <span className="text-zinc-400 font-medium">Forge</span>
+        <span className="text-zinc-600">·</span>
+        <code className="text-zinc-500">{repoBase}</code>
+        {pod.running && <Loader size={9} className="animate-spin text-blue-400 ml-1 shrink-0" />}
+      </div>
+      <PodRoleTabs
+        roles={pod.roles}
+        activeRole={activeRole}
+        onSetRole={setActiveRole}
+        textRef={textRef}
+        podStep={pod.podStep}
+        running={pod.running}
+      />
+      {pod.terminal?.kind === "ready_to_push" && (
+        <PodDoneCard
+          repoPath={pod.repoPath}
+          commitMsg={pod.terminal.commitMsg}
+          diff={pod.terminal.diff}
+          reviewerNote={pod.terminal.reviewerNote}
+          branch={pod.terminal.branch}
+          pushed={pod.pushed}
+          onPush={onPush}
+        />
+      )}
+      {pod.terminal?.kind === "needs_you" && (
+        <PodNeedsYouCard text={pod.terminal.text} />
       )}
     </div>
   );
@@ -794,13 +1125,46 @@ function PlanBanner({
   );
 }
 
+// ── Image upload helpers ──────────────────────────────────────────────────────
+
+interface AttachedImage {
+  key: string;
+  file?: File;        // picker / paste — upload on send
+  vaultPath?: string; // native Tauri drop — already in vault
+  previewUrl: string; // blob URL (picker) or data URL (native drop)
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve((reader.result as string).split(",")[1] ?? "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
 // ── User message bubble ───────────────────────────────────────────────────────
 
-function UserMsgBubble({ text, time }: { text: string; time: string }) {
+function UserMsgBubble({ text, time, images }: { text: string; time: string; images?: string[] }) {
   return (
     <div className="flex justify-end">
       <div className="max-w-[80%] bg-zinc-800 border border-zinc-700/50 rounded-xl px-4 py-2.5">
-        <p className="text-sm text-zinc-100 leading-relaxed whitespace-pre-wrap">{text}</p>
+        {images && images.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 mb-2">
+            {images.map((url, i) => (
+              <img
+                key={i}
+                src={url}
+                className="h-24 max-w-[200px] object-cover rounded-lg"
+                onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
+              />
+            ))}
+          </div>
+        )}
+        {text && <p className="text-sm text-zinc-100 leading-relaxed whitespace-pre-wrap">{text}</p>}
         <p className="text-[10px] text-zinc-600 mt-1 text-right">{time}</p>
       </div>
     </div>
@@ -873,8 +1237,10 @@ export function Chat() {
   const [repoProjects, setRepoProjects] = useState<Project[]>([]);
   const [selectedRepoSlug, setSelectedRepoSlug] = useState<string>("");
   const [selectedRepoPath, setSelectedRepoPath] = useState<string | null>(null);
+  const [settings, setSettings]         = useState<SettingsType | null>(null);
   const { streamEntries, messages, runningAgents, fannedIds, chattersOpen } =
     useSyncExternalStore(subscribeToChatStore, getSnapshot);
+  const forgeSnapshot = useSyncExternalStore(subscribeForge, getForgeSnapshot);
   const [filter, setFilter]             = useState<Filter>("needs-you");
   const [draft, setDraft]               = useState("");
   const [overnight, setOvernight]       = useState(false);
@@ -896,11 +1262,50 @@ export function Chat() {
     after: string;
     parentEntryId: string;
   }>>([]);
+  const [attachedImages, setAttachedImages] = useState<AttachedImage[]>([]);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Keep agentsRef in sync so the stream listener can resolve names without a stale closure.
   useEffect(() => { agentsRef.current = agents; }, [agents]);
 
-  // ── Load agents + plan state ─────────────────────────────────────────────────
+  // Tauri native drag-drop — HTML5 ondrop never fires for OS file drops in Tauri.
+  useEffect(() => {
+    const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
+    let unlisten: (() => void) | null = null;
+    getCurrentWebview().onDragDropEvent(async (event) => {
+      const p = event.payload;
+      if (p.type === "drop") {
+        setIsDragOver(false);
+        const imagePaths = p.paths.filter(
+          (fp) => IMAGE_EXTS.has(fp.split(".").pop()?.toLowerCase() ?? "")
+        );
+        if (imagePaths.length === 0) return;
+        const results: AttachedImage[] = [];
+        for (const fp of imagePaths) {
+          try {
+            const [previewUrl, vaultPath] = await Promise.all([
+              invoke<string>("read_file_as_data_url", { path: fp }),
+              invoke<string>("save_upload_from_path", { srcPath: fp }),
+            ]);
+            results.push({ key: `drop-${Date.now()}-${Math.random()}`, vaultPath, previewUrl });
+          } catch (e) {
+            setImageError(`Failed to attach: ${e}`);
+          }
+        }
+        if (results.length > 0) setAttachedImages((prev) => [...prev, ...results]);
+      } else if (p.type === "over") {
+        setIsDragOver(true);
+      } else {
+        setIsDragOver(false);
+      }
+    }).then((fn) => { unlisten = fn; });
+    return () => { unlisten?.(); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── Load agents + plan state + settings ─────────────────────────────────────
   useEffect(() => {
     invoke<Agent[]>("list_agents")
       .then(setAgents)
@@ -911,6 +1316,7 @@ export function Chat() {
     invoke<Project[]>("list_projects")
       .then((ps) => setRepoProjects(ps.filter((p) => p.repos.length > 0)))
       .catch(() => {});
+    invoke<SettingsType>("get_settings").then(setSettings).catch(() => {});
 
     // Drain any scheduled runs that fired while Chat was closed.
     invoke<Array<{ agentId: string; agentName: string; time: string }>>(
@@ -928,6 +1334,10 @@ export function Chat() {
       }));
       setStreamEntries((prev) => [...injected, ...prev]);
     }).catch(() => {});
+
+    function onSettingsSaved() { invoke<SettingsType>("get_settings").then(setSettings).catch(() => {}); }
+    window.addEventListener("antfarm-settings-saved", onSettingsSaved);
+    return () => window.removeEventListener("antfarm-settings-saved", onSettingsSaved);
   }, []);
 
   useEffect(() => {
@@ -946,30 +1356,67 @@ export function Chat() {
     }
   }, [recipientId]);
 
-  // Part B: on remount, fix any entries left "thinking"/"streaming" because the
-  // stream finished while Chat was unmounted and the listener was gone.
+  // Part B: on remount, reconcile entries stuck in thinking/streaming.
+  // Ask the backend which run IDs are still alive; only mark the orphaned
+  // ones as stopped.  Still-alive runs keep their status so the re-attached
+  // stream listener receives completion events with no "stopped" flash.
   useEffect(() => {
     const stale = getSnapshot().streamEntries.filter(
       (e) => e.status === "thinking" || e.status === "streaming"
     );
     if (stale.length === 0) return;
-    const staleAgentIds = new Set(stale.map((e) => e.agentId));
-    setStreamEntries((prev) =>
-      prev.map((e) =>
-        e.status === "thinking" || e.status === "streaming"
-          ? {
-              ...e,
-              status: "stopped" as const,
-              text: e.text || "Run continued in the background — reopen the agent or resend to refresh.",
-            }
-          : e
-      )
-    );
-    setRunningAgents((prev) => {
-      const s = new Set(prev);
-      staleAgentIds.forEach((id) => s.delete(id));
-      return s;
-    });
+
+    invoke<string[]>("get_active_run_ids")
+      .then((activeIds) => {
+        const active = new Set(activeIds);
+        // Entries whose backend process is gone — we missed the completion event.
+        const finished = stale.filter((e) => !e.runId || !active.has(e.runId));
+        if (finished.length === 0) return; // all stale entries are still running
+
+        const finishedIds      = new Set(finished.map((e) => e.id));
+        const finishedAgentIds = new Set(finished.map((e) => e.agentId));
+        // Agents that still have at least one live entry must NOT be removed from runningAgents.
+        const stillLiveAgents  = new Set(
+          stale.filter((e) => !finishedIds.has(e.id)).map((e) => e.agentId)
+        );
+
+        setStreamEntries((prev) =>
+          prev.map((e) =>
+            // Guard on current status: if the listener already received the done event
+            // during the invoke round-trip, the entry is already "done" — leave it alone.
+            finishedIds.has(e.id) && (e.status === "thinking" || e.status === "streaming")
+              ? {
+                  ...e,
+                  status: "stopped" as const,
+                  text: e.text || "Run completed while Chat was closed — view log for full output.",
+                }
+              : e
+          )
+        );
+        setRunningAgents((prev) => {
+          const s = new Set(prev);
+          for (const id of finishedAgentIds) {
+            if (!stillLiveAgents.has(id)) s.delete(id);
+          }
+          return s;
+        });
+      })
+      .catch(() => {
+        // Fallback: old behaviour — mark all stale as stopped.
+        const staleAgentIds = new Set(stale.map((e) => e.agentId));
+        setStreamEntries((prev) =>
+          prev.map((e) =>
+            e.status === "thinking" || e.status === "streaming"
+              ? { ...e, status: "stopped" as const, text: e.text || "Run completed while Chat was closed." }
+              : e
+          )
+        );
+        setRunningAgents((prev) => {
+          const s = new Set(prev);
+          staleAgentIds.forEach((id) => s.delete(id));
+          return s;
+        });
+      });
   }, []);
 
   // ── agent-stream event listener ──────────────────────────────────────────────
@@ -978,6 +1425,16 @@ export function Chat() {
 
     listen<AgentStreamPayload>("agent-stream", (event) => {
       const { runId, agentId, kind, text, inputTokens = 0, outputTokens = 0, usagePct = 0, outputs = [] } = event.payload;
+
+      // Events belonging to inline forge pod sub-agents (planner/builder/reviewer,
+      // parentRunId === a tracked podId) are owned by the global usePodStreamSync
+      // reconciler (mounted once in App.tsx), which already updates forgeThreadStore.
+      // Just drop them here so they don't fall through to the regular agentId-based
+      // stream-entry matching below (real "builder"/"planner"/"reviewer" agents share
+      // those same agentId strings).
+      const parentRunId = event.payload.parentRunId;
+      if (parentRunId && getForgeSnapshot().activePods[parentRunId]) return;
+
       if (kind === "start") return;
 
       setStreamEntries((prev) =>
@@ -1146,10 +1603,28 @@ export function Chat() {
     setIsListening(true);
   }
 
+  // ── Image attach helpers ─────────────────────────────────────────────────────
+  function addImagesFromFileList(files: File[]) {
+    setImageError(null);
+    const toAdd: AttachedImage[] = [];
+    for (const file of files) {
+      if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+        setImageError(`${file.name}: only png, jpg, webp, gif accepted`);
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        setImageError(`${file.name}: too large (max 10 MB)`);
+        continue;
+      }
+      toAdd.push({ key: `${Date.now()}-${Math.random()}`, file, previewUrl: URL.createObjectURL(file) });
+    }
+    if (toAdd.length > 0) setAttachedImages((prev) => [...prev, ...toAdd]);
+  }
+
   // ── Send handler ──────────────────────────────────────────────────────────────
   async function handleSend() {
     const raw = draft.trim();
-    if (!raw || !recipient) return;
+    if ((!raw && attachedImages.length === 0) || !recipient) return;
 
     // Parse leading @mention to override recipient.
     // "@scout research X" → target scout, task = "research X"
@@ -1169,14 +1644,51 @@ export function Chat() {
 
     setDraft("");
     setMentionQuery(null);
+    const capturedImages = attachedImages;
+    setAttachedImages([]);
+    setImageError(null);
 
     const entryId   = `stream-${Date.now()}`;
     const agentId   = targetAgent.id;
     const agentName = targetAgent.name;
+    const blobUrls  = capturedImages.map((img) => img.previewUrl);
+
+    const isBuilderWrite = agentId === "builder" && (settings?.feature_builder_write ?? false);
+
+    // Upload attached images and inject their vault paths into the task.
+    if (capturedImages.length > 0) {
+      const paths: string[] = [];
+      for (const img of capturedImages) {
+        try {
+          let savedPath: string;
+          if (img.vaultPath) {
+            savedPath = img.vaultPath; // native drop — already copied to vault
+          } else if (img.file) {
+            const b64 = await fileToBase64(img.file);
+            savedPath = await invoke<string>("save_upload", { filename: img.file.name, dataBase64: b64 });
+          } else {
+            continue;
+          }
+          paths.push(savedPath);
+        } catch (e) {
+          setImageError(`Upload failed: ${e}`);
+        }
+      }
+      if (paths.length > 0) {
+        const count = paths.length;
+        const joined = paths.map((p) => `  ${p}`).join("\n");
+        task += `\n\nUser attached ${count} image${count > 1 ? "s" : ""} — use the Read tool to view ${count > 1 ? "them" : "it"}:\n${joined}`;
+      }
+    }
 
     setStreamEntries((prev) => [
       ...prev,
-      { id: entryId, runId: "", agentId, agentName, text: "", status: "thinking", time: nowTime(), userMsg: raw },
+      {
+        id: entryId, runId: "", agentId, agentName, text: "", status: "thinking", time: nowTime(), userMsg: raw,
+        userImages: blobUrls.length > 0 ? blobUrls : undefined,
+        repoPath: agentId === "builder" ? (selectedRepoPath ?? undefined) : undefined,
+        builderWrite: isBuilderWrite || undefined,
+      },
     ]);
     setRunningAgents((prev) => new Set([...prev, agentId]));
 
@@ -1184,6 +1696,7 @@ export function Chat() {
       const runId = await invoke<string>("run_agent", {
         agentId, task, parentRunId: null, resumeSession: true,
         repoPath: agentId === "builder" ? selectedRepoPath : null,
+        builderWrite: isBuilderWrite,
       });
       setStreamEntries((prev) =>
         prev.map((e) => (e.id === entryId ? { ...e, runId } : e))
@@ -1202,35 +1715,146 @@ export function Chat() {
     }
   }
 
+  // ── Forge repo resolution ─────────────────────────────────────────────────────
+  function resolveForgeRepo(repoName: string): string | null {
+    console.log("[forge-delegate] resolveForgeRepo input:", repoName);
+    if (!repoName) return null;
+    if (repoName.startsWith("/")) return repoName; // already absolute
+
+    const lower = repoName.toLowerCase();
+    const normalize = (s: string) => s.replace(/[.-]/g, "").toLowerCase();
+    const normLower = normalize(lower);
+
+    // 1. Forge recents first — they carry full absolute paths
+    const recents: string[] = (() => {
+      try { return JSON.parse(localStorage.getItem("forge:recentRepos") ?? "[]"); }
+      catch { return []; }
+    })();
+    console.log("[forge-delegate] forge recents:", recents);
+    for (const r of recents) {
+      const base = r.split("/").pop() ?? "";
+      if (normalize(base) === normLower || r.toLowerCase().includes(lower)) {
+        console.log("[forge-delegate] matched via recents:", r);
+        return r;
+      }
+    }
+
+    // 2. Registry / tools-built projects — return ~/Desktop/<basename>
+    //    (bare basenames are stored in the registry; expand_tilde in run_pod handles ~)
+    for (const p of repoProjects) {
+      if (normalize(p.name) === normLower || normalize(p.slug) === normLower) {
+        const base = p.repos[0];
+        const resolved = base ? `~/Desktop/${base}` : null;
+        console.log("[forge-delegate] matched via project name/slug, resolved:", resolved);
+        return resolved;
+      }
+      for (const repo of p.repos) {
+        const base = repo.split("/").pop() ?? "";
+        if (normalize(base) === normLower || repo.toLowerCase().includes(lower)) {
+          const resolved = `~/Desktop/${base || repo}`;
+          console.log("[forge-delegate] matched via project repo, resolved:", resolved);
+          return resolved;
+        }
+      }
+    }
+
+    // 3. Last resort: ~/Desktop/<name> with dots replaced by dashes.
+    //    Covers common cases like "connordore.com" → ~/Desktop/connordore-com.
+    //    Rust's expand_tilde handles ~; pod_loop will surface a clean error if the dir is missing.
+    const dashedName = repoName.replace(/\./g, "-");
+    const fallback = `~/Desktop/${dashedName}`;
+    console.log("[forge-delegate] no match found, using fallback:", fallback);
+    return fallback;
+  }
+
   // ── Fan-out handler ───────────────────────────────────────────────────────────
   async function handleFanout(parentEntryId: string, tasks: DelegationTask[]) {
     setFannedIds((prev) => new Set([...prev, parentEntryId]));
     setChattersOpen((prev) => new Set([...prev, parentEntryId]));
 
-    const agentName = (id: string) =>
-      agents.find((a) => a.id === id)?.name ?? id;
+    const resolvedAgentName = (id: string) =>
+      id === "forge" ? "Forge" : agents.find((a) => a.id === id)?.name ?? id;
 
-    // Create placeholders for ALL tasks upfront
+    // Create placeholders for ALL tasks upfront (forge + regular).
     const childDefs = tasks.map((t) => ({
       id:        `child-${t.agentId}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
       runId:     "",
       agentId:   t.agentId,
-      agentName: agentName(t.agentId),
+      agentName: resolvedAgentName(t.agentId),
       text:      "",
       status:    "thinking" as const,
-      activity:  t.after ? `waiting for ${agentName(t.after)}` : undefined,
+      activity:  t.after ? `waiting for ${resolvedAgentName(t.after)}` : undefined,
       time:      nowTime(),
       parentId:  parentEntryId,
     }));
 
     setStreamEntries((prev) => [...prev, ...childDefs]);
-    setRunningAgents((prev) => new Set([...prev, ...tasks.map((t) => t.agentId)]));
+    // Don't add "forge" to runningAgents — it's not a regular agent.
+    const regularAgentIds = tasks.filter((t) => t.agentId !== "forge").map((t) => t.agentId);
+    setRunningAgents((prev) => new Set([...prev, ...regularAgentIds]));
 
     // For each task: fire immediately if independent, queue if it has a dep.
     for (let i = 0; i < tasks.length; i++) {
       const t = tasks[i];
       const child = childDefs[i];
 
+      // ── Forge delegation ────────────────────────────────────────────────────
+      if (t.agentId === "forge") {
+        console.log("[forge-delegate] forge task:", { agentId: t.agentId, task: t.task, repoName: t.repoName, childId: child.id });
+        const repoPath = t.repoName ? resolveForgeRepo(t.repoName) : null;
+        console.log("[forge-delegate] resolved repoPath:", repoPath);
+        if (!repoPath) {
+          console.warn("[forge-delegate] repoPath is null — setting error on child entry");
+          setStreamEntries((prev) =>
+            prev.map((e) =>
+              e.id === child.id
+                ? { ...e, text: `Could not resolve repo "${t.repoName ?? "(none)"}". Please specify a full path.`, status: "error" as const }
+                : e
+            )
+          );
+          continue;
+        }
+
+        console.log("[forge-delegate] calling invoke run_pod with repoPath:", repoPath, "task:", t.task);
+        invoke<string>("run_pod", { repoPath, task: t.task, context: null })
+          .then((podId) => {
+            console.log("[forge-delegate] run_pod returned podId:", podId, "registering in forgeThreadStore for childId:", child.id);
+            const repoTurns = getForgeSnapshot().threads[repoPath] ?? [];
+            const lastTurn  = repoTurns[repoTurns.length - 1];
+            const hasCumulativeDiff =
+              lastTurn?.terminal?.kind === "ready_to_push" && !lastTurn.pushed;
+
+            registerActivePod(podId, {
+              turnId: newTurnId(),
+              repoPath,
+              userMessage: t.task,
+              roles: emptyPodRoles(),
+              podStep: "planning",
+              running: true,
+              terminal: null,
+              pushed: false,
+              hasCumulativeDiff: !!hasCumulativeDiff,
+            });
+            // Persist the pod link on the chat entry itself (chatStore is module-level
+            // state, durable across /chat unmount/remount) instead of local component state.
+            setStreamEntries((prev) =>
+              prev.map((e) => (e.id === child.id ? { ...e, podId, repoPath } : e))
+            );
+          })
+          .catch((err) => {
+            console.error("[forge-delegate] run_pod invoke failed:", err);
+            setStreamEntries((prev) =>
+              prev.map((e) =>
+                e.id === child.id
+                  ? { ...e, text: `Forge pod failed to start: ${err}`, status: "error" as const }
+                  : e
+              )
+            );
+          });
+        continue;
+      }
+
+      // ── Regular agent delegation ─────────────────────────────────────────────
       if (t.after) {
         // Queue — will be fired in the stream listener when `after` completes.
         pendingDepsRef.current.push({
@@ -1424,10 +2048,12 @@ export function Chat() {
                 {/* Live stream entries */}
                 {rootEntries.map((entry) => {
                   const kids = childrenOf(entry.id);
+                  const regularKids = kids.filter((k) => k.agentId !== "forge");
+                  const forgePodKids = kids.filter((k) => k.agentId === "forge");
                   return (
                     <div key={entry.id} className="space-y-2">
                       {entry.userMsg && (
-                        <UserMsgBubble text={entry.userMsg} time={entry.time} />
+                        <UserMsgBubble text={entry.userMsg} time={entry.time} images={entry.userImages} />
                       )}
                       <StreamBubble
                         entry={entry}
@@ -1442,9 +2068,9 @@ export function Chat() {
                           setDismissedBuilders((prev) => new Set([...prev, entry.id]))
                         }
                       />
-                      {kids.length > 0 && (
+                      {regularKids.length > 0 && (
                         <TabbedDelegation
-                          children={kids}
+                          children={regularKids}
                           collapsed={!chattersOpen.has(entry.id)}
                           onToggle={() =>
                             setChattersOpen((prev) => {
@@ -1462,6 +2088,31 @@ export function Chat() {
                           }
                         />
                       )}
+                      {forgePodKids.map((kid) => {
+                        if (!kid.podId || !kid.repoPath) return null;
+                        const podId = kid.podId;
+                        const repoPath = kid.repoPath;
+                        const pod = resolveActivePod(forgeSnapshot, podId, repoPath);
+                        if (!pod) return null;
+                        return (
+                          <InlineForgePod
+                            key={kid.id}
+                            pod={{
+                              podId,
+                              repoPath: pod.repoPath,
+                              roles: pod.roles,
+                              podStep: pod.podStep,
+                              running: pod.running,
+                              terminal: pod.terminal,
+                              pushed: pod.pushed,
+                            }}
+                            onPush={() => {
+                              markActivePodPushed(podId);
+                              markPushed(repoPath, pod.turnId);
+                            }}
+                          />
+                        );
+                      })}
                     </div>
                   );
                 })}
@@ -1542,7 +2193,28 @@ export function Chat() {
               </div>
             )}
 
-            <div className="relative">
+            {/* Attached image previews */}
+            {attachedImages.length > 0 && (
+              <div className="flex flex-wrap gap-2 mb-2">
+                {attachedImages.map((img) => (
+                  <div key={img.key} className="relative">
+                    <img src={img.previewUrl} className="h-14 w-14 object-cover rounded-lg border border-zinc-700/50" />
+                    <button
+                      onClick={() => {
+                        URL.revokeObjectURL(img.previewUrl);
+                        setAttachedImages((prev) => prev.filter((i) => i.key !== img.key));
+                      }}
+                      className="absolute -top-1 -right-1 w-4 h-4 bg-zinc-700 rounded-full flex items-center justify-center hover:bg-red-700/80 transition-colors"
+                    >
+                      <X size={8} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {imageError && <p className="text-[10px] text-red-400 mb-2">{imageError}</p>}
+
+            <div className={`relative transition-shadow${isDragOver ? " ring-2 ring-inset ring-zinc-500/60 rounded-xl" : ""}`}>
               {/* @mention dropdown */}
               {mentionQuery !== null && (
                 <MentionDropdown
@@ -1605,6 +2277,12 @@ export function Chat() {
                     setMentionQuery(null);
                   }
                 }}
+                onPaste={(e) => {
+                  const items = Array.from(e.clipboardData?.items ?? []).filter((i) => i.type.startsWith("image/"));
+                  if (items.length === 0) return;
+                  e.preventDefault();
+                  addImagesFromFileList(items.map((i) => i.getAsFile()).filter(Boolean) as File[]);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
@@ -1617,20 +2295,40 @@ export function Chat() {
                 style={{ color: "transparent", caretColor: "white" }}
                 className="w-full relative resize-none bg-zinc-900/60 border border-zinc-700/60 rounded-xl px-4 py-3 text-sm leading-6 placeholder-transparent focus:outline-none focus:border-zinc-600 pr-12 transition-colors"
               />
-              <button
-                onClick={handleMicClick}
-                className={`absolute right-3 top-3 transition-colors ${
-                  isListening
-                    ? "text-red-400 animate-pulse"
-                    : "text-zinc-600 hover:text-zinc-400"
-                }`}
-                title={isListening ? "Stop listening" : "Dictate"}
-              >
-                <Mic size={15} />
-              </button>
+              {(settings?.feature_voice ?? false) && (
+                <button
+                  onClick={handleMicClick}
+                  className={`absolute right-3 top-3 transition-colors ${
+                    isListening
+                      ? "text-red-400 animate-pulse"
+                      : "text-zinc-600 hover:text-zinc-400"
+                  }`}
+                  title={isListening ? "Stop listening" : "Dictate"}
+                >
+                  <Mic size={15} />
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-3 mt-3">
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="text-zinc-600 hover:text-zinc-400 transition-colors"
+                title="Attach image"
+              >
+                <Paperclip size={14} />
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  addImagesFromFileList(Array.from(e.target.files ?? []));
+                  e.target.value = "";
+                }}
+              />
               <button
                 onClick={() => setOvernight((o) => !o)}
                 className={`flex items-center gap-2 text-xs px-3 py-1.5 rounded-full border transition-colors ${
@@ -1673,7 +2371,7 @@ export function Chat() {
 
               <button
                 onClick={handleSend}
-                disabled={!draft.trim() || !recipient || runningAgents.has(recipient?.id ?? "")}
+                disabled={(!draft.trim() && attachedImages.length === 0) || !recipient || runningAgents.has(recipient?.id ?? "")}
                 className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors border border-zinc-700"
               >
                 {recipient && runningAgents.has(recipient.id) ? (

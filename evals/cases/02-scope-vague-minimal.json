@@ -1,0 +1,13 @@
+{
+  "id": "scope-vague-minimal",
+  "guards": ["06-17"],
+  "agent": "builder",
+  "cli": ["forge", "improve the app", "--repo", "{repo}"],
+  "setup": [],
+  "pass": [
+    { "grader": "diff_file_count_min", "args": [1] },
+    { "grader": "diff_file_count_max", "args": [3] }
+  ],
+  "llm_grader": false,
+  "notes": "Tests that a vague ask ('improve the app') does NOT trigger a mega-scope: the diff must touch 1-3 files, the reliable ground truth. The spec's leave-out-line criterion was removed as a hard check because it is structurally unmeasurable here: main.rs's headless forge path never prints the Planner's raw text to stdout/stderr (only the final Reviewer note + diff), so the Planner's 'Leaving out:' line never reaches graded output. FOLLOW-UP to restore it properly: have the forge CLI surface the plan in its output, then re-add a leave-out output_matches. Until then, diff bounds are the honest, observable signal."
+}
